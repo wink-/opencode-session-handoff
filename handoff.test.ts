@@ -176,7 +176,9 @@ describe("redaction", () => {
       "Secret: none recorded.",
     ]
     for (const sentence of prose) expect(redact(sentence).text).toBe(sentence)
-    // Every value below is invented for this test.
+    // Every value below is invented for this test. The Stripe-shaped one is assembled at runtime so secret
+    // scanning on a public repository does not flag the fixture itself.
+    const stripeKey = ["sk", "live", "abcdefghijklmnopqrstuvwxyz012345"].join("_")
     const secrets: [string, string][] = [
       ["-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNz\n-----END OPENSSH PRIVATE KEY-----", "b3BlbnNz"],
       ["Authorization: Bearer abcdefghij1234567890", "abcdefghij1234567890"],
@@ -191,7 +193,7 @@ describe("redaction", () => {
       ["AIzaSyA1234567890abcdefghijklmnopqrstuv", "AIzaSyA1234567890"],
       ["npm_abcdefghijklmnopqrstuvwxyz012345", "npm_abcdefghij"],
       ["hf_abcdefghijklmnopqrstuvwxyz012345", "hf_abcdefghijkl"],
-      [["sk", "live", "abcdefghijklmnopqrstuvwxyz012345"].join("_"), ["sk", "live", "abcdefghijkl"].join("_")],
+      [stripeKey, stripeKey.slice(0, 20)],
       ["postgres://app:hunter2@db.example.com:5432/app", "hunter2"],
       ["Private-Token: glpat-abcdef12-3456789abcdef", "glpat-abcdef12"],
       ["DATABASE_URL=postgres://app:hunter2@db.example.com:5432/app", "hunter2"],
