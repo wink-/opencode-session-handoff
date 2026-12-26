@@ -4,11 +4,11 @@ title: "opencode-session-handoff"
 description: "OpenCode V2 context-limit sentinel and structured local session handoff plugin with explicit confirmed rotation"
 tags: [project, opencode, plugin, context, handoff]
 x-lab-owner: "Oracle"
-x-lab-stage: lab
+x-lab-stage: evaluated
 x-lab-target: "opencode-plugin"
 x-lab-victory: "An OpenCode V2 plugin that estimates context fill, injects one-time threshold warnings, writes a redacted structured handoff, and archives a session only on explicit confirmation with a handoff on record, verified by unit/wiring tests and isolated-server load"
 x-lab-created: "2026-12-26T14:53:56Z"
-x-lab-updated: "2026-12-26T15:35:00Z"
+x-lab-updated: "2026-12-26T15:28:34Z"
 ---
 
 # opencode-session-handoff
