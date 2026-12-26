@@ -2,7 +2,7 @@
 # Functional evaluation entry point for opencode-session-handoff.
 # Exit 0 only when every objective check passes.
 set -uo pipefail
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/.." || exit 1
 
 fail=0
 

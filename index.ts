@@ -1,6 +1,6 @@
 // The OpenCode V2 server plugin: context sentinel, structured handoff tools and explicit confirmed rotation.
 import { Plugin } from "@opencode/plugin"
-import { mkdir, writeFile, readFile, stat } from "node:fs/promises"
+import { mkdir, writeFile, readFile, rename, stat } from "node:fs/promises"
 import { homedir } from "node:os"
 import * as nodePath from "node:path"
 import { validateOptions, type Options } from "./src/options.ts"
@@ -25,7 +25,13 @@ type AnyContext = {
 }
 
 const deps: HandoffDeps = {
-  fs: { mkdir: (path, options) => mkdir(path, options), writeFile: (path, data) => writeFile(path, data, "utf-8"), readFile: (path) => readFile(path, "utf-8"), stat: (path) => stat(path) },
+  fs: {
+    mkdir: (path, options) => mkdir(path, options),
+    writeFile: (path, data, options) => writeFile(path, data, { encoding: "utf-8", mode: options?.mode }),
+    rename: (oldPath, newPath) => rename(oldPath, newPath),
+    readFile: (path) => readFile(path, "utf-8"),
+    stat: (path) => stat(path),
+  },
   path: nodePath,
   now: () => new Date(),
 }
@@ -55,7 +61,6 @@ export default Plugin.define({
     const sentinel = new Sentinel(options, (model) => limits.get(model))
 
     const registrations: Array<{ dispose?: () => void | Promise<void> }> = []
-    const cleanupFns: Array<() => void | Promise<void>> = []
     const controller = new AbortController()
 
     registrations.push(
@@ -94,7 +99,7 @@ export default Plugin.define({
       void (async () => {
         try {
           for await (const event of context.event!.subscribe({
-            types: ["session.step.ended", "session.model.selected", "session.archived"],
+            types: ["session.step.ended", "session.archived", "session.deleted"],
             signal: controller.signal,
           })) {
             const data = (event.data ?? {}) as Record<string, unknown>
@@ -103,7 +108,7 @@ export default Plugin.define({
             if (event.type === "session.step.ended") {
               const tokens = data.tokens as SessionTokens | undefined
               if (tokens && typeof tokens === "object") sentinel.noteStep(sessionID, tokens)
-            } else if (event.type === "session.archived") {
+            } else if (event.type === "session.archived" || event.type === "session.deleted") {
               sentinel.forget(sessionID)
             }
           }
@@ -173,7 +178,7 @@ export default Plugin.define({
           })
           editor.add({
             name: "session_rotate",
-            description: "Rotate this session: requires confirm:true and a handoff on record. Archives the session; lists automation IDs that must be retargeted manually (2.6.7 has no automation update API).",
+            description: "Rotate this session: requires confirm:true and a handoff on record. Archives the session; lists automation IDs that must be retargeted manually (2.6.7 plugin API has no automation update method; the server HTTP/UI still can).",
             options: { codemode: true },
             input: {
               type: "object",
@@ -198,16 +203,18 @@ export default Plugin.define({
               try { exists = (await stat(handoffPath)).isFile() } catch {}
               if (!exists) return { content: "session_rotate refused: handoff file does not exist" }
               let automationIDs: string[] = []
+              let automationListError = false
               try {
                 const listed = await context.experimental?.automation?.list?.()
                 const rows = Array.isArray(listed) ? listed : (listed as any)?.data
-                if (Array.isArray(rows)) {
-                  automationIDs = rows
-                    .filter((row: any) => row?.action?.to?.session === sessionID || row?.sessionID === sessionID)
-                    .map((row: any) => String(row?.id ?? "unknown"))
-                }
-              } catch {}
-              const automations = automationIDs.length > 0 ? automationIDs.join(", ") : "none found"
+                if (!Array.isArray(rows)) throw new Error("unavailable")
+                automationIDs = rows
+                  .filter((row: any) => row?.action?.to?.session === sessionID || row?.sessionID === sessionID)
+                  .map((row: any) => String(row?.id ?? "unknown"))
+              } catch {
+                automationListError = true
+              }
+              const automations = automationListError ? "could not be listed (check manually)" : automationIDs.length > 0 ? automationIDs.join(", ") : "none found"
               if (input?.archive === false) {
                 return { content: `Rotation plan (not archived): handoff=${handoffPath}; automations pointing at this session=${automations}. Retarget automations manually, then call session_rotate with confirm:true.` }
               }
@@ -234,7 +241,6 @@ export default Plugin.define({
     log("active", { warnAt: options.warnAt, criticalAt: options.criticalAt, notify: options.notify, exempt: options.exemptAgents.length })
     return async () => {
       controller.abort()
-      for (const cleanup of cleanupFns) { try { await cleanup() } catch {} }
       for (const registration of registrations) { try { await registration.dispose?.() } catch {} }
     }
   },

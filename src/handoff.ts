@@ -103,7 +103,11 @@ export function handoffFileName(date: Date, sessionID: string): string {
   const y = date.getUTCFullYear()
   const m = String(date.getUTCMonth() + 1).padStart(2, "0")
   const d = String(date.getUTCDate()).padStart(2, "0")
-  return `${y}-${m}-${d}-${sessionAlias(sessionID)}-handoff.md`
+  const hh = String(date.getUTCHours()).padStart(2, "0")
+  const mm = String(date.getUTCMinutes()).padStart(2, "0")
+  const ss = String(date.getUTCSeconds()).padStart(2, "0")
+  const ms = String(date.getUTCMilliseconds()).padStart(3, "0")
+  return `${y}-${m}-${d}-${hh}${mm}${ss}${ms}Z-${sessionAlias(sessionID)}-handoff.md`
 }
 
 export function renderHandoff(meta: HandoffMeta, fields: NormalizedHandoff, now: Date): string {
@@ -150,7 +154,9 @@ export async function writeHandoff(input: {
   const path = input.deps.path.join(input.options.outDir, fileName)
   const markdown = renderHandoff(input.meta, normalized.fields, now)
   await input.deps.fs.mkdir(input.options.outDir, { recursive: true })
-  await input.deps.fs.writeFile(path, markdown)
+  const temp = `${path}.tmp-${now.getTime()}`
+  await input.deps.fs.writeFile(temp, markdown, { mode: 0o600 })
+  await input.deps.fs.rename(temp, path)
   return {
     ok: true,
     path,

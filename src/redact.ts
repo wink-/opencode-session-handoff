@@ -17,6 +17,12 @@ export type RedactionKind =
   | "npm-token"
   | "huggingface-token"
   | "stripe-key"
+  | "gitlab-token"
+  | "tailscale-key"
+  | "google-client-secret"
+  | "cookie"
+  | "query-secret"
+  | "secret-key"
 
 export type RedactionCounts = Partial<Record<RedactionKind, number>>
 
@@ -37,26 +43,33 @@ interface Rule {
 const RULES: Rule[] = [
   { kind: "private-key", pattern: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, replacement: "[redacted:private-key]" },
   { kind: "private-key", pattern: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]{0,4096}/g, replacement: "[redacted:private-key]" },
-  { kind: "aws-secret-key", pattern: /\b(AWS_SECRET_ACCESS_KEY|AWS_SECRET_KEY|aws_secret_access_key)(["']?\s*[:=>]\s*["']?)[A-Za-z0-9/+=]{30,}(["']?)/gi, replacement: "$1$2[redacted:aws-secret-key]" },
-  { kind: "url-credential", pattern: /\b([a-z][a-z0-9+.-]*:\/\/)[^\s\/@:"']+:[^\s\/@"']+@/gi, replacement: "$1[redacted:url-credential]@" },
+  { kind: "cookie", pattern: /\b((?:Set-)?Cookie\s*:\s*)[^\n]+/gi, replacement: "$1[redacted:cookie]" },
+  { kind: "labelled-secret", pattern: /\b(server\s+password)(\s+)([^\s"']{4,})/gi, replacement: "$1$2[redacted:labelled-secret]" },
   {
     kind: "labelled-secret",
-    pattern: /(\b(?:api[_-]?key|apikey|access[_-]?token|auth[_-]?token|refresh[_-]?token|token|password|passwd|pwd|secret|client[_-]?secret|private[_-]?token)\b["']?\s*(?:[:=]| is | was )\s*)(["']?)[^\s"',;)}\]]{6,}/gi,
+    pattern: /((?:\b(?:[A-Za-z0-9]+_)*(?:api[_-]?key|apikey|access[_-]?key|private[_-]?key|secret[_-]?key|client[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|password|passwd|pwd|secret|token)\b)\s*["']?\s*(?:[:=]| is | was )\s*)(?:"[^"\n]*"|'[^'\n]*'|[^\n]+)/gi,
     replacement: "$1[redacted:labelled-secret]",
   },
+  { kind: "aws-secret-key", pattern: /\b(AWS_SECRET_ACCESS_KEY|AWS_SECRET_KEY|aws_secret_access_key)(["']?\s*[:=>]\s*["']?)[A-Za-z0-9/+=]{30,}(["']?)/gi, replacement: "$1$2[redacted:aws-secret-key]" },
+  { kind: "url-credential", pattern: /\b([a-z][a-z0-9+.-]*:\/\/)[^\s\/@:"']+:[^\s\/@"']+@/gi, replacement: "$1[redacted:url-credential]@" },
+  { kind: "query-secret", pattern: /([?&](?:sig|signature|token|key|secret|password|access_token)=)([^&#\s"']+)/gi, replacement: "$1[redacted:query-secret]" },
   { kind: "bearer-token", pattern: /\b(Bearer|Basic|Token)\s+[A-Za-z0-9\-._~+/=]{12,}/g, replacement: "$1 [redacted:bearer-token]" },
   { kind: "github-token", pattern: /\bgh[pousr]_[A-Za-z0-9]{20,}\b/g, replacement: "[redacted:github-token]" },
   { kind: "github-token", pattern: /\bgh[A-Za-z0-9]{36,}\b/g, replacement: "[redacted:github-token]" },
   { kind: "github-fine-grained-token", pattern: /\bgithub_pat_[A-Za-z0-9_]{16,}\b/g, replacement: "[redacted:github-fine-grained-token]" },
+  { kind: "gitlab-token", pattern: /\bglpat-[A-Za-z0-9_-]{10,}\b/g, replacement: "[redacted:gitlab-token]" },
+  { kind: "tailscale-key", pattern: /\btskey-[A-Za-z0-9_-]{8,}\b/g, replacement: "[redacted:tailscale-key]" },
+  { kind: "google-client-secret", pattern: /\bGOCSPX-[A-Za-z0-9_-]{10,}\b/g, replacement: "[redacted:google-client-secret]" },
+  { kind: "secret-key", pattern: /\bdjango-insecure-[A-Za-z0-9_-]{8,}\b/g, replacement: "[redacted:secret-key]" },
   { kind: "api-key", pattern: /\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{16,}\b/g, replacement: "[redacted:api-key]" },
   { kind: "jwt", pattern: /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, replacement: "[redacted:jwt]" },
   { kind: "aws-access-key", pattern: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, replacement: "[redacted:aws-access-key]" },
   { kind: "slack-token", pattern: /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g, replacement: "[redacted:slack-token]" },
   { kind: "google-api-key", pattern: /\bAIza[0-9A-Za-z_-]{35}\b/g, replacement: "[redacted:google-api-key]" },
-  { kind: "npm-token", pattern: /\bnpm_[A-Za-z0-9]{36}\b/g, replacement: "[redacted:npm-token]" },
+  { kind: "npm-token", pattern: /\bnpm_[A-Za-z0-9]{16,}\b/g, replacement: "[redacted:npm-token]" },
   { kind: "huggingface-token", pattern: /\bhf_[A-Za-z0-9]{20,}\b/g, replacement: "[redacted:huggingface-token]" },
   { kind: "stripe-key", pattern: /\b[sr]k_(?:live|test)_[A-Za-z0-9]{10,}\b/g, replacement: "[redacted:stripe-key]" },
-]
+ ]
 
 /** True when the text still holds something a rule would match, so a placeholder cannot be re-expanded. */
 export function looksLikeSecret(text: string): boolean {

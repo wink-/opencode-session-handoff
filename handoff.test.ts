@@ -112,6 +112,43 @@ describe("redaction", () => {
     expect(describeRedaction(r.counts)).toContain("redacted")
     expect(describeRedaction({})).toBe("no secret found")
   })
+  test("redacts environment-style labels, server password, cookies, query signatures and extra token shapes", () => {
+    const vectors = [
+      "npm_abcdefghijklmnopqrstuvwxyz012345",
+      "- password: correct horse battery staple",
+      "DB_PASSWORD=hunter2abc",
+      "export GITHUB_TOKEN=glpat-abcdef12-3456789abcdef",
+      "SECRET_KEY=django-insecure-xyz123abc",
+      "GOOGLE_CLIENT_SECRET=GOCSPX-abcDEF123-ghi",
+      "OPENCODE_SERVER_PASSWORD=DdcyqC6aCpt0BATMpXtQ4hUfOgF",
+      "server password DdcyqC6aCpt0BATMpXtQ4hUfOgF",
+      "CF_API_TOKEN=abcDEF123ghi456jkl789mno012pqr3",
+      "tskey-auth-kskipcase-abcdefghijklmnopqrstuvwxyz",
+      "Cookie: session=abcDEF123ghi456jkl789mno",
+      "https://x.blob.core.windows.net/c?sv=2024-01-01&sig=abc%2FDEF%3D",
+    ]
+    for (const vector of vectors) {
+      const r = redact(vector)
+      expect(r.total).toBeGreaterThan(0)
+      expect(r.text).not.toContain("hunter2abc")
+      expect(r.text).not.toContain("glpat-")
+      expect(r.text).not.toContain("django-insecure-")
+      expect(r.text).not.toContain("GOCSPX-")
+      expect(r.text).not.toContain("DdcyqC6")
+      expect(r.text).not.toContain("abcDEF123")
+      expect(r.text).not.toContain("kskipcase")
+      expect(r.text).not.toContain("abc%2FDEF")
+      expect(r.text).not.toContain("horse battery")
+      expect(r.text).not.toContain("abcdefghijklmnopqrstuvwxyz012345")
+    }
+    expect(describeRedaction({})).toBe("no secret found")
+  })
+  test("clean text with words like tokenizer/passwordless is not over-redacted", () => {
+    const r = redact("The tokenizer never stores a passwordless session key")
+    expect(r.total).toBe(0)
+    expect(r.text).toBe("The tokenizer never stores a passwordless session key")
+  })
+
   test("private key blocks are removed without leaving the body", () => {
     const key = "-----BEGIN PRIVATE KEY-----\nSECRETKEYDATASHOULDNOTSURVIVE\n-----END PRIVATE KEY-----"
     const r = redact(`before\n${key}\nafter`)
@@ -207,7 +244,7 @@ describe("handoff writing", () => {
     })
     expect(r.ok).toBe(true)
     if (r.ok) {
-      expect(r.fileName).toMatch(/^2026-12-26-s-[0-9a-f]{6}-handoff\.md$/)
+      expect(r.fileName).toMatch(/^2026-12-26-150000000Z-s-[0-9a-f]{6}-handoff\.md$/)
       expect(path.dirname(r.path)).toBe(dir)
       const md = readFileSync(r.path, "utf-8")
       expect(md).toContain("## Goal")
@@ -219,6 +256,19 @@ describe("handoff writing", () => {
       expect(r.redaction.description).toBe("no secret found")
     }
     expect(handoffFileName(now, "ses_test_123456")).toBe(r.ok ? r.fileName : "")
+  })
+  test("two handoffs at different times get unique names, mode 600 and atomic rename target", async () => {
+    const dir = tempDir()
+    const o = validateOptions({ outDir: dir }, ENV)
+    const base = { raw: { goal: "g", state: "s", next_steps: "n" }, meta: { sessionID: "ses_dup_123456" }, options: o }
+    const one = await writeHandoff({ ...base, deps: { fs: fs as any, path: path as any, now: () => new Date("2026-12-26T15:00:00.000Z") } })
+    const two = await writeHandoff({ ...base, deps: { fs: fs as any, path: path as any, now: () => new Date("2026-12-26T15:00:00.500Z") } })
+    expect(one.ok && two.ok).toBe(true)
+    if (one.ok && two.ok) {
+      expect(one.path).not.toBe(two.path)
+      const mode = (await fs.stat(one.path)).mode & 0o777
+      expect(mode).toBe(0o600)
+    }
   })
   test("renders None recorded for optional empty sections and handles unknown model", () => {
     const fields = { goal: ["g"], state: ["s"], decisions: [], evidence: [], open_questions: [], next_steps: ["n"] }

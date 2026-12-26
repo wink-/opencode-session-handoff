@@ -9,7 +9,7 @@ Tested against OpenCode 2.6.7 V2 plugin contracts. Context fill is an **estimate
 - **Context sentinel:** `ctx.session.hook("context")` estimates tokens (default `charsPerToken: 4`) and compares them with the model's context limit from `ctx.model.list({types:["chat"]})` (cached). At `warnAt` (default 0.75) and `criticalAt` (default 0.90) it injects a one-time session instruction warning — via `session.instructions.entry.put` — without sending a prompt or waking a turn. It clears the instruction with hysteresis (`warnAt - 0.05`), on model change, or when the limit is unknown. Provider-reported prompt tokens from `session.step.ended` events are folded in when available.
 - **`session_handoff_write` tool:** validates structured fields (`goal`, `state`, `decisions`, `evidence`, `open_questions`, `next_steps`), redacts common secrets/tokens before writing, and saves Markdown under `outDir` named `<UTC-date>-<session-alias>-handoff.md`.
 - **`session_handoff_status` tool:** reports estimated tokens, limit, ratio, thresholds, notification state, last handoff path and a rotation recommendation (`none`/`handoff-now`/`rotate-now`/`unknown-limit`/`exempt`).
-- **`session_rotate` tool:** requires `confirm: true` and a handoff file inside `outDir`. With `archive: false` it returns a rotation plan only. Otherwise it archives this session (`ctx.session.update({ archived: true })`), verifies the archived timestamp, and lists automation IDs that pointed at the session for manual retargeting. **It never retargets automations**: OpenCode 2.6.7's plugin API exposes `create`/`list`/`delete` for automations but no update.
+- **`session_rotate` tool:** requires `confirm: true` and a handoff file inside `outDir`. With `archive: false` it returns a rotation plan only. Otherwise it archives this session (`ctx.session.update({ archived: true })`), verifies the archived timestamp, and lists automation IDs that pointed at the session for manual retargeting (or says the list could not be read). **It never retargets automations**: OpenCode 2.6.7's plugin API exposes `create`/`list`/`delete` for automations; the server HTTP API has `PATCH /api/experimental/automation/{id}`, so retarget via the server/UI after verifying the target.
 
 ## Configuration
 
@@ -46,17 +46,18 @@ Options are validated strictly; unknown options or bad values fail plugin setup.
 
 ## Install and verify
 
-1. Copy `index.ts` and `src/` into a plugin directory, e.g. `~/.config/opencode/plugins/session-handoff/`.
-2. Add the plugin entry to global `opencode.json(c)` and reload. Confirm `GET /api/plugin?location[directory]=<dir>` lists `opencode.session-handoff` active.
+1. Copy `index.ts` and `src/` into a plugin directory outside auto-discovery, e.g. `~/.config/opencode/oracle-plugins/session-handoff/` (do not put it under auto-discovered `plugins/` while also adding a config entry: that loads the same id twice).
+2. Add the plugin entry `{"package": "./oracle-plugins/session-handoff", "options": {...}}` to global `opencode.json(c)` and reload. Confirm `GET /api/plugin?location[directory]=<dir>` lists `opencode.session-handoff` active.
 3. In a session near a threshold, check `session_handoff_status`; call `session_handoff_write` with your fields; then `session_rotate` with `confirm: true` (or `archive: false` first to preview the plan).
 
-Handoff files are local durable notes intended for the next session/operator; they contain the session id/directory and redacted fields. Never put raw credentials in them; redaction is a safety net, not a guarantee. The tool does not send prompts, credentials or network requests.
+Handoff files are local durable notes intended for the next session/operator; they are written atomically (temp file + rename) with mode 600, unique to the millisecond, and contain the session id/directory and redacted fields. Never put raw credentials in them; redaction covers common tokens/passwords/env dumps/headers/query secrets but is a safety net, not a guarantee. The tool does not send prompts, credentials or network requests.
 
 ## Development
 
 ```bash
-bun test          # 23 unit/wiring tests (mock hooks/context; temp dirs for handoffs)
+bun test          # 26 unit/wiring tests (mock hooks/context; temp dirs for handoffs)
 bash eval/evaluate.sh
+bash scripts/lab.sh   # tests + isolated OpenCode 2.6.7 load check when opencode is installed
 ```
 
 Source: `index.ts` (hook/tools wiring), `src/options.ts`, `src/estimate.ts`, `src/redact.ts`, `src/sentinel.ts`, `src/handoff.ts`, `src/types.ts`.

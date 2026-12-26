@@ -119,7 +119,8 @@ export interface AutomationClient {
 /** The file system and path functions, injectable for tests. */
 export interface HandoffFs {
   mkdir(path: string, options: { recursive: true }): Promise<unknown>
-  writeFile(path: string, data: string): Promise<unknown>
+  writeFile(path: string, data: string, options?: { mode?: number }): Promise<unknown>
+  rename(oldPath: string, newPath: string): Promise<unknown>
   readFile(path: string): Promise<string>
   stat(path: string): Promise<{ isFile(): boolean }>
 }
