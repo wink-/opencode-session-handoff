@@ -1,0 +1,11 @@
+{
+  "name": "opencode-session-handoff",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "OpenCode V2 context-limit sentinel and structured session handoff plugin",
+  "exports": { ".": "./index.ts" },
+  "scripts": {
+    "test": "bun test"
+  }
+}

@@ -16,7 +16,9 @@ else
   fail=1
 fi
 
-# Add any additional objective checks here (lint, build, smoke tests, limits).
+if [[ -x "$HOME/lab/bin/lab" ]]; then
+  if ! "$HOME/lab/bin/lab" validate docs; then echo "FAIL: OKF docs validation" >&2; fail=1; fi
+fi
 
 if [[ "$fail" -eq 0 ]]; then
   echo "PASS: objective evaluation"

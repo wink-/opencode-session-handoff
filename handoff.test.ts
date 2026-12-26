@@ -1,0 +1,230 @@
+import { afterEach, describe, expect, test } from "bun:test"
+import { mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import * as path from "node:path"
+import * as fs from "node:fs/promises"
+import { validateOptions, OptionError, normalizeOutDir, DEFAULT_OUT_DIR } from "./src/options.ts"
+import { estimateContext, jsonChars, LimitCache, limitFor, modelKey, parseModelList } from "./src/estimate.ts"
+import { describeRedaction, redact } from "./src/redact.ts"
+import { Sentinel, warningText, observedPromptTokens, sessionAlias, RESET_MARGIN, INSTRUCTION_KEY } from "./src/sentinel.ts"
+import { handoffFileName, normalizeHandoff, renderHandoff, writeHandoff } from "./src/handoff.ts"
+
+const ENV = { path: { resolve: path.resolve }, home: "/home/tester" }
+const D = { path, now: () => new Date("2026-12-26T15:00:00Z") }
+const tempDirs: string[] = []
+afterEach(() => { while (tempDirs.length) rmSync(tempDirs.pop()!, { recursive: true, force: true }) })
+const tempDir = () => { const d = mkdtempSync(join(tmpdir(), "session-handoff-")); tempDirs.push(d); return d }
+
+describe("options", () => {
+  test("defaults and outDir expansion", () => {
+    const o = validateOptions(undefined, ENV)
+    expect(o.warnAt).toBe(0.75)
+    expect(o.criticalAt).toBe(0.9)
+    expect(o.charsPerToken).toBe(4)
+    expect(o.notify).toBe(true)
+    expect(o.maxFieldChars).toBe(4000)
+    expect(o.outDir).toBe("/home/tester/.local/state/opencode/handoffs")
+    expect(normalizeOutDir("~/handoffs", path, "/home/tester")).toBe("/home/tester/handoffs")
+    expect(normalizeOutDir("/tmp/h", path, "/home/tester")).toBe("/tmp/h")
+  })
+  test("strict validation rejects unknown keys and bad values", () => {
+    expect(() => validateOptions({ nope: 1 }, ENV)).toThrow(OptionError)
+    expect(() => validateOptions({ warnAt: 0.9, criticalAt: 0.9 }, ENV)).toThrow(/warnAt must be below criticalAt/)
+    expect(() => validateOptions({ warnAt: 0 }, ENV)).toThrow(/warnAt/)
+    expect(() => validateOptions({ charsPerToken: 0 }, ENV)).toThrow(/charsPerToken/)
+    expect(() => validateOptions({ notify: "yes" }, ENV)).toThrow(/notify/)
+    expect(() => validateOptions({ exemptAgents: [1] }, ENV)).toThrow(/exemptAgents/)
+    expect(() => validateOptions({ maxFieldChars: 0 }, ENV)).toThrow(/maxFieldChars/)
+    expect(() => validateOptions({ maxItems: 1.5 }, ENV)).toThrow(/maxItems/)
+    expect(() => validateOptions({ limitCacheMs: -5 }, ENV)).toThrow(/limitCacheMs/)
+    expect(() => validateOptions({ outDir: "relative/dir" }, ENV)).toThrow(/outDir must be absolute/)
+    expect(() => validateOptions({ log: "no" }, ENV)).toThrow(/log must be a function/)
+    expect(() => validateOptions([], ENV)).toThrow(/must be an object/)
+  })
+  test("custom values are preserved and exemptAgents deduped", () => {
+    const log = () => {}
+    const o = validateOptions({ warnAt: 0.5, criticalAt: 0.8, charsPerToken: 3, notify: false, exemptAgents: ["a", "a", "b"], outDir: "/x", maxFieldChars: 10, maxItems: 2, limitCacheMs: 42, log }, ENV)
+    expect(o).toMatchObject({ warnAt: 0.5, criticalAt: 0.8, charsPerToken: 3, notify: false, exemptAgents: ["a", "b"], outDir: "/x", maxFieldChars: 10, maxItems: 2, limitCacheMs: 42, log })
+  })
+})
+
+describe("estimate and model limits", () => {
+  test("estimates whole request tokens from JSON chars", () => {
+    const e = estimateContext({ system: [{ type: "text", text: "abcd" }], messages: [{ role: "user", content: "efgh" }], tools: { a: { description: "x" } } }, 4)
+    expect(e.chars).toBe(jsonChars([{ type: "text", text: "abcd" }]) + jsonChars([{ role: "user", content: "efgh" }]) + jsonChars({ a: { description: "x" } }))
+    expect(e.tokens).toBe(Math.ceil(e.chars / 4))
+    expect(jsonChars(undefined)).toBe(0)
+    expect(estimateContext({ system: undefined, messages: undefined }, 4).tokens).toBe(0)
+  })
+  test("parses model lists and limits", () => {
+    const list = parseModelList({ data: [{ providerID: "opencode", id: "a", limit: { context: 1000 } }, { providerID: "opencode", modelID: "b", limit: { context: 2000 } }] })
+    expect(list).toHaveLength(2)
+    expect(parseModelList([{ providerID: "x", id: "y" }])).toHaveLength(1)
+    expect(parseModelList({ data: "bad" })).toEqual([])
+    expect(limitFor(list, { providerID: "opencode", id: "a" })).toBe(1000)
+    expect(limitFor(list, { providerID: "opencode", id: "b" })).toBe(2000)
+    expect(limitFor(list, { providerID: "opencode", id: "missing" })).toBeNull()
+    expect(modelKey({ providerID: "p", id: "m" })).toBe("p/m")
+  })
+  test("LimitCache caches and refreshes after TTL; failures keep prior list", async () => {
+    let calls = 0, clock = 1000, fail = false
+    const cache = new LimitCache(async () => {
+      calls += 1
+      if (fail) throw new Error("boom")
+      return { data: [{ providerID: "p", id: "m", limit: { context: 100 } }] }
+    }, 100, () => clock)
+    expect(cache.age()).toBeNull()
+    expect(await cache.get({ providerID: "p", id: "m" })).toBe(100)
+    expect(calls).toBe(1)
+    expect(await cache.get({ providerID: "p", id: "m" })).toBe(100)
+    expect(calls).toBe(1)
+    clock = 1101
+    fail = true
+    expect(await cache.get({ providerID: "p", id: "m" })).toBe(100)
+    expect(calls).toBe(2)
+    fail = false
+    expect(await cache.get({ providerID: "p", id: "m" })).toBe(100)
+    expect(calls).toBe(3)
+    expect(cache.age()).toBe(0)
+  })
+})
+
+describe("redaction", () => {
+  test("redacts tokens, keys, labelled secrets and keeps ordinary text", () => {
+    const text = [
+      "token gho_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+      "key sk-abcdefghijklmnopqrstuvwx",
+      "Authorization: Bearer abcdefghijklmnopqrstuvwx",
+      "password=hunter2secret",
+      "github_pat_1234567890abcdefghij",
+      "https://user:pass@example.com/path",
+      "AKIAABCDEFGHIJKLMNOP",
+      "normal text here",
+    ].join("\n")
+    const r = redact(text)
+    expect(r.total).toBeGreaterThanOrEqual(7)
+    expect(r.text).not.toContain("gho_")
+    expect(r.text).not.toContain("sk-abcdef")
+    expect(r.text).not.toContain("hunter2secret")
+    expect(r.text).not.toContain("user:pass")
+    expect(r.text).toContain("normal text here")
+    expect(describeRedaction(r.counts)).toContain("redacted")
+    expect(describeRedaction({})).toBe("no secret found")
+  })
+  test("private key blocks are removed without leaving the body", () => {
+    const key = "-----BEGIN PRIVATE KEY-----\nSECRETKEYDATASHOULDNOTSURVIVE\n-----END PRIVATE KEY-----"
+    const r = redact(`before\n${key}\nafter`)
+    expect(r.text).not.toContain("SECRETKEYDATA")
+    expect(r.counts["private-key"]).toBe(1)
+  })
+})
+
+describe("sentinel context levels", () => {
+  const options = () => validateOptions({ outDir: "/tmp/unused" })
+  const limits = async () => 1000
+  test("warn then critical once each; clear with hysteresis; model-change clears", async () => {
+    const s = new Sentinel(options(), limits)
+    let o = await s.observe({ sessionID: "ses_1", agent: "build", model: { providerID: "p", id: "m" }, tokens: 700, now: 1 })
+    expect(o.actions).toEqual([])
+    expect(o.state?.level).toBe("ok")
+    o = await s.observe({ sessionID: "ses_1", agent: "build", model: { providerID: "p", id: "m" }, tokens: 800, now: 2 })
+    expect(o.actions.map((a) => a.type)).toEqual(["notify"])
+    expect(o.actions[0]).toMatchObject({ type: "notify", level: "warn" })
+    expect(s.status("ses_1").recommendation).toBe("handoff-now")
+    o = await s.observe({ sessionID: "ses_1", agent: "build", model: { providerID: "p", id: "m" }, tokens: 950, now: 3 })
+    expect(o.actions.map((a) => a.type)).toEqual(["notify"])
+    expect(o.actions[0]).toMatchObject({ type: "notify", level: "critical" })
+    expect(s.status("ses_1").recommendation).toBe("rotate-now")
+    // 70% is within warnAt - RESET_MARGIN (0.70 boundary is <= 0.70) => cleared after being non-ok? Wait 0.75-0.05=0.70; 700/1000=0.7 clears.
+    o = await s.observe({ sessionID: "ses_1", agent: "build", model: { providerID: "p", id: "m" }, tokens: 690, now: 4 })
+    expect(o.actions.map((a) => a.type)).toEqual(["clear"])
+    expect(o.actions[0]).toMatchObject({ reason: "below-threshold" })
+    // warn again, then change model -> clear first
+    await s.observe({ sessionID: "ses_1", agent: "build", model: { providerID: "p", id: "m" }, tokens: 800, now: 5 })
+    o = await s.observe({ sessionID: "ses_1", agent: "build", model: { providerID: "p", id: "m2" }, tokens: 800, now: 6 })
+    expect(o.actions.map((a) => a.type)).toEqual(["clear", "notify"])
+    expect(o.actions[0]).toMatchObject({ reason: "model-changed" })
+  })
+  test("exempt agents are ignored; unknown limit reports unknown-limit", async () => {
+    const s = new Sentinel(validateOptions({ exemptAgents: ["free"] }), async () => null)
+    const o = await s.observe({ sessionID: "ses_1", agent: "free", model: { providerID: "p", id: "m" }, tokens: 999999, now: 1 })
+    expect(o).toEqual({ state: null, ratio: null, actions: [] })
+    const o2 = await s.observe({ sessionID: "ses_2", agent: "build", model: { providerID: "p", id: "m" }, tokens: 100, now: 1 })
+    expect(o2.actions).toEqual([])
+    expect(s.status("ses_2").recommendation).toBe("unknown-limit")
+    expect(s.status("ses_1", true).recommendation).toBe("exempt")
+  })
+  test("observed prompt tokens feed the estimate and handoff path is recorded/forgotten", async () => {
+    const s = new Sentinel(options(), async () => 1000)
+    await s.observe({ sessionID: "ses_1", agent: "build", model: { providerID: "p", id: "m" }, tokens: 100, now: 1 })
+    s.noteStep("ses_1", { input: 800, cache: { read: 50, write: 0 } })
+    const o = await s.observe({ sessionID: "ses_1", agent: "build", model: { providerID: "p", id: "m" }, tokens: 100, now: 2 })
+    expect(o.ratio).toBeCloseTo(0.85)
+    expect(s.status("ses_1").recommendation).toBe("handoff-now")
+    expect(observedPromptTokens({ input: 1, cache: { read: 2, write: 3 } })).toBe(6)
+    expect(observedPromptTokens(undefined)).toBeNull()
+    s.recordHandoff("ses_1", "/tmp/h.md", 3)
+    expect(s.handoffPath("ses_1")).toBe("/tmp/h.md")
+    expect(s.forget("ses_1")).toBe(true)
+    expect(s.handoffPath("ses_1")).toBeNull()
+  })
+  test("warning text names size and instructions; session alias hides id", () => {
+    expect(warningText("critical", 950, 1000, 0.95)).toContain("CRITICAL")
+    expect(warningText("warn", 800, 1000, 0.8)).toContain("session_handoff_write")
+    const alias = sessionAlias("ses_secret_123456")
+    expect(alias.startsWith("s-")).toBe(true)
+    expect(alias).not.toContain("ses_")
+    expect(INSTRUCTION_KEY).toContain("session-handoff")
+  })
+})
+
+describe("handoff writing", () => {
+  const options = (extra: Record<string, unknown> = {}) => validateOptions({ outDir: "/tmp/unused", maxItems: 3, maxFieldChars: 20, ...extra })
+  test("validates required fields, unknown fields, caps and redacts", () => {
+    expect(normalizeHandoff({}, options())).toEqual({ ok: false, error: "goal is required and cannot be empty" })
+    expect(normalizeHandoff({ goal: "g", state: "s", next_steps: "n", bogus: "x" }, options())).toEqual({ ok: false, error: 'unknown field "bogus"' })
+    expect(normalizeHandoff({ goal: 5, state: "s", next_steps: "n" }, options())).toEqual({ ok: false, error: "goal must be a string or an array of strings" })
+    expect(normalizeHandoff({ goal: "x".repeat(21), state: "s", next_steps: "n" }, options())).toEqual({ ok: false, error: "goal item exceeds 20 characters" })
+    expect(normalizeHandoff({ goal: ["a", "b", "c", "d"], state: "s", next_steps: "n" }, options())).toEqual({ ok: false, error: "goal has 4 items; the maximum is 3" })
+    const ok = normalizeHandoff({ goal: "g", state: "s", next_steps: "n", decisions: ["use token gho_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"] }, options({ maxFieldChars: 100 }))
+    expect(ok.ok).toBe(true)
+    if (ok.ok) {
+      expect(ok.total).toBeGreaterThanOrEqual(1)
+      expect(ok.fields.decisions[0]).not.toContain("gho_")
+      expect(ok.fields.goal).toEqual(["g"])
+    }
+  })
+  test("renders markdown and writes into outDir with a date/alias filename", async () => {
+    const dir = tempDir()
+    const o = validateOptions({ outDir: dir }, ENV)
+    const now = new Date("2026-12-26T15:00:00Z")
+    const r = await writeHandoff({
+      raw: { goal: "Ship it", state: "Built", next_steps: ["Run eval"], open_questions: "Should we publish?", evidence: "tests 1/1" },
+      meta: { sessionID: "ses_test_123456", agent: "build", model: { providerID: "p", id: "m" }, directory: "/work", tokens: 800, limit: 1000, ratio: 0.8 },
+      options: o,
+      deps: { fs: fs as any, path: path as any, now: () => now },
+    })
+    expect(r.ok).toBe(true)
+    if (r.ok) {
+      expect(r.fileName).toMatch(/^2026-12-26-s-[0-9a-f]{6}-handoff\.md$/)
+      expect(path.dirname(r.path)).toBe(dir)
+      const md = readFileSync(r.path, "utf-8")
+      expect(md).toContain("## Goal")
+      expect(md).toContain("Ship it")
+      expect(md).toContain("## Next steps")
+      expect(md).toContain("- Run eval")
+      expect(md).toContain("800 / 1000 tokens (80%)")
+      expect(md).toContain("Should we publish?")
+      expect(r.redaction.description).toBe("no secret found")
+    }
+    expect(handoffFileName(now, "ses_test_123456")).toBe(r.ok ? r.fileName : "")
+  })
+  test("renders None recorded for optional empty sections and handles unknown model", () => {
+    const fields = { goal: ["g"], state: ["s"], decisions: [], evidence: [], open_questions: [], next_steps: ["n"] }
+    const md = renderHandoff({ sessionID: "ses_1", tokens: null, limit: null, ratio: null }, fields, new Date("2026-12-26T00:00:00Z"))
+    expect(md).toContain("Model: unknown")
+    expect(md).toContain("_None recorded._")
+    expect(md).toContain("Context estimate: unknown / unknown tokens (unknown)")
+  })
+})

@@ -1,4 +1,4 @@
 # Documentation Update Log
 
 ## 2026-12-26
-* **Creation**: Initialized the documentation bundle for opencode-session-handoff.
+* **Creation**: Built opencode-session-handoff: context sentinel, redacted handoff writer, status and confirmed rotation tools, 23 tests and docs.

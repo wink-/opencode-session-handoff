@@ -5,13 +5,13 @@ targets:
   staging:
     host: null
     method: manual
-    healthcheck: null
+    healthcheck: "isolated OpenCode 2.6.7 server lists opencode.session-handoff active in GET /api/plugin?location[directory]=<dir> and logs its active line; unit tests pass"
     requires_approval: false
   production:
     host: null
     method: manual
-    healthcheck: null
+    healthcheck: "plugin active in /api/plugin; session_handoff_status answers; session_handoff_write creates a redacted handoff in outDir; session_rotate requires confirm:true and archives only with a handoff on record"
     requires_approval: true
 rollback:
-  method: redeploy_previous_tag
-  notes: "Document exact rollback commands here."
+  method: remove_config_entry
+  notes: "Remove the plugin directory and its opencode.json(c) entry (config reloads live without restart), or restore the previous config backup. Existing handoff Markdown files under outDir remain; no session or database state is modified except explicit session_rotate archives."
