@@ -28,7 +28,7 @@ Make long-running session rotation safe and repeatable: warn before the context 
 
 ## Victory criteria
 
-- `bun test` (26 tests) and `eval/evaluate.sh` pass; plugin loads in OpenCode 2.6.7 isolated server and registers hooks/tools.
+- `bun test` (30 tests) and `eval/evaluate.sh` pass; plugin loads in OpenCode 2.6.7 isolated server and registers hooks/tools.
 - Threshold warnings fire once per level, clear correctly, and never fire for exempt agents; handoffs validate/redact/render/write; rotation refuses without confirmation or handoff and verifies archive.
 - Limitations documented: heuristic estimate, redaction best-effort, automation retargeting manual on 2.6.7.
 
@@ -38,7 +38,7 @@ Make long-running session rotation safe and repeatable: warn before the context 
 
 ## Evaluation plan
 
-- Objective: `bash scripts/test.sh` (`bun test`, 26 tests), `bash eval/evaluate.sh` (tests + OKF validation when lab CLI present), isolated OpenCode 2.6.7 server load.
+- Objective: `bash scripts/test.sh` (`bun test`, 30 tests), `bash eval/evaluate.sh` (tests + OKF validation when lab CLI present), isolated OpenCode 2.6.7 server load.
 - Judgment: `eval/criteria.md`.
 - Promotion target: `opencode-plugin`; manual install on a host's OpenCode config, requires approval.
 

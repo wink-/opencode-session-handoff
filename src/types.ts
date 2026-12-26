@@ -121,6 +121,8 @@ export interface HandoffFs {
   mkdir(path: string, options: { recursive: true }): Promise<unknown>
   writeFile(path: string, data: string, options?: { mode?: number }): Promise<unknown>
   rename(oldPath: string, newPath: string): Promise<unknown>
+  /** Removes the temporary file when the rename fails; optional, so older call sites keep working. */
+  unlink?(path: string): Promise<unknown>
   readFile(path: string): Promise<string>
   stat(path: string): Promise<{ isFile(): boolean }>
 }

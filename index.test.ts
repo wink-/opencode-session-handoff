@@ -1,6 +1,6 @@
 // Plugin wiring with a mock @opencode/plugin and mock context: no server, credentials or network.
 import { afterEach, describe, expect, mock, test } from "bun:test"
-import { mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
@@ -114,6 +114,16 @@ describe("plugin wiring", () => {
     expect(md).toContain("## Next steps")
     const status = await f.run("session_handoff_status", {})
     expect(status.content).toContain(`handoff=${path}`)
+  })
+  test("write tool refuses cleanly when outDir cannot be written", async () => {
+    const dir = tempDir()
+    writeFileSync(join(dir, "file"), "x")
+    const f = await load({ outDir: join(dir, "file", "nested") })
+    const out = await f.run("session_handoff_write", { goal: "g", state: "s", next_steps: "n" })
+    expect(out.content).toContain("session_handoff_write refused")
+    expect(out.content).toContain("ENOTDIR")
+    expect(out.content).not.toContain(dir)
+    await f.cleanup()
   })
   test("rotate requires confirm, handoff on record, file in outDir; plan vs archive", async () => {
     const f = await load({}, { automations: [{ id: "aut_1", action: { type: "prompt", to: { session: "ses_test_123456" } } }, { id: "aut_other", action: { to: { session: "ses_other" } } }] })

@@ -141,6 +141,19 @@ export function renderHandoff(meta: HandoffMeta, fields: NormalizedHandoff, now:
   return lines.join("\n")
 }
 
+/** The error code alone (`EACCES`, `ENOTDIR`): a refusal names no path. */
+function errorCode(error: unknown): string {
+  const code = (error as { code?: unknown } | null)?.code
+  return typeof code === "string" && /^[A-Z]+$/.test(code) ? code : "error"
+}
+
+/** Removes the temporary file after a failed rename; a second failure here is not worth reporting. */
+async function removeQuietly(deps: HandoffDeps, path: string): Promise<void> {
+  try {
+    await deps.fs.unlink?.(path)
+  } catch {}
+}
+
 export async function writeHandoff(input: {
   raw: unknown
   meta: HandoffMeta
@@ -153,10 +166,19 @@ export async function writeHandoff(input: {
   const fileName = handoffFileName(now, input.meta.sessionID)
   const path = input.deps.path.join(input.options.outDir, fileName)
   const markdown = renderHandoff(input.meta, normalized.fields, now)
-  await input.deps.fs.mkdir(input.options.outDir, { recursive: true })
   const temp = `${path}.tmp-${now.getTime()}`
-  await input.deps.fs.writeFile(temp, markdown, { mode: 0o600 })
-  await input.deps.fs.rename(temp, path)
+  try {
+    await input.deps.fs.mkdir(input.options.outDir, { recursive: true })
+    await input.deps.fs.writeFile(temp, markdown, { mode: 0o600 })
+  } catch (error) {
+    return { ok: false, error: `could not write the handoff (${errorCode(error)})` }
+  }
+  try {
+    await input.deps.fs.rename(temp, path)
+  } catch (error) {
+    await removeQuietly(input.deps, temp)
+    return { ok: false, error: `could not place the handoff (${errorCode(error)})` }
+  }
   return {
     ok: true,
     path,

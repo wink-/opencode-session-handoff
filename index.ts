@@ -1,6 +1,6 @@
 // The OpenCode V2 server plugin: context sentinel, structured handoff tools and explicit confirmed rotation.
 import { Plugin } from "@opencode/plugin"
-import { mkdir, writeFile, readFile, rename, stat } from "node:fs/promises"
+import { mkdir, writeFile, readFile, rename, unlink, stat } from "node:fs/promises"
 import { homedir } from "node:os"
 import * as nodePath from "node:path"
 import { validateOptions, type Options } from "./src/options.ts"
@@ -29,6 +29,7 @@ const deps: HandoffDeps = {
     mkdir: (path, options) => mkdir(path, options),
     writeFile: (path, data, options) => writeFile(path, data, { encoding: "utf-8", mode: options?.mode }),
     rename: (oldPath, newPath) => rename(oldPath, newPath),
+    unlink: (path) => unlink(path),
     readFile: (path) => readFile(path, "utf-8"),
     stat: (path) => stat(path),
   },

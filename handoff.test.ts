@@ -120,8 +120,8 @@ describe("redaction", () => {
       "export GITHUB_TOKEN=glpat-abcdef12-3456789abcdef",
       "SECRET_KEY=django-insecure-xyz123abc",
       "GOOGLE_CLIENT_SECRET=GOCSPX-abcDEF123-ghi",
-      "OPENCODE_SERVER_PASSWORD=DdcyqC6aCpt0BATMpXtQ4hUfOgF",
-      "server password DdcyqC6aCpt0BATMpXtQ4hUfOgF",
+      "OPENCODE_SERVER_PASSWORD=A1b2C3d4E5f6G7h8I9j0K1l2M3n4",
+      "server password A1b2C3d4E5f6G7h8I9j0K1l2M3n4",
       "CF_API_TOKEN=abcDEF123ghi456jkl789mno012pqr3",
       "tskey-auth-kskipcase-abcdefghijklmnopqrstuvwxyz",
       "Cookie: session=abcDEF123ghi456jkl789mno",
@@ -134,7 +134,7 @@ describe("redaction", () => {
       expect(r.text).not.toContain("glpat-")
       expect(r.text).not.toContain("django-insecure-")
       expect(r.text).not.toContain("GOCSPX-")
-      expect(r.text).not.toContain("DdcyqC6")
+      expect(r.text).not.toContain("A1b2C3")
       expect(r.text).not.toContain("abcDEF123")
       expect(r.text).not.toContain("kskipcase")
       expect(r.text).not.toContain("abc%2FDEF")
@@ -147,6 +147,72 @@ describe("redaction", () => {
     const r = redact("The tokenizer never stores a passwordless session key")
     expect(r.total).toBe(0)
     expect(r.text).toBe("The tokenizer never stores a passwordless session key")
+  })
+
+  test("ordinary sentences keep their prose while the secret vectors stay caught", () => {
+    const prose = [
+      "Goal: ship the redaction fix by Friday.",
+      "State: 41 tests pass; two fail on arm64.",
+      "The secret is that the build cache lives outside the workspace.",
+      "Password rotation is owned by the platform team.",
+      "Token usage dropped after compaction (120k of 200k).",
+      "Decided to keep the API key in the password manager, never in files.",
+      "Cookie consent banner was removed in commit ab12cd3.",
+      "Next step: ask the owner whether the access key should be scoped to one bucket.",
+      "Evidence: curl -s https://example.com/health returns 200 in 40 ms.",
+      "The server password is printed once at startup; it is not stored.",
+      "Open question: was the password reset before or after the incident?",
+      "Private key handling stays in the ssh-agent.",
+      "See https://example.com/docs?page=2&key=name for the syntax.",
+      "Set-Cookie handling moved to middleware/http.go.",
+      "The npm_token test uses a fake value.",
+      "Run bun test, then git push (never --force).",
+      "Query: SELECT * FROM tokens WHERE expired = 1;",
+      "secret_key rotation is quarterly.",
+      "Decision: pwd is the project root, not the worktree.",
+      "tokens: 120k of 200k used",
+      "export TOKEN_COUNT=120000 in the harness",
+      "the secret is out of the bag: the flag was inverted",
+      "Secret: none recorded.",
+    ]
+    for (const sentence of prose) expect(redact(sentence).text).toBe(sentence)
+    // Every value below is invented for this test.
+    const secrets: [string, string][] = [
+      ["-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNz\n-----END OPENSSH PRIVATE KEY-----", "b3BlbnNz"],
+      ["Authorization: Bearer abcdefghij1234567890", "abcdefghij1234567890"],
+      ['"password": "hunter2abc"', "hunter2abc"],
+      ["ghp_abcdefghijklmnopqrstuvwxyz0123456789", "ghp_abcdefghij"],
+      ["github_pat_abcdefghijklmnopqrstuvwxyz0123456789", "github_pat_abcdef"],
+      ["sk-ant-abcdefghijklmnopqrstuvwxyz0123456789", "sk-ant-abcdefgh"],
+      ["eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijklmnopqrstuvwxyz0123456789", "eyJhbGciOiJIUzI1NiJ9"],
+      ["AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "wJalrXUtnFEMI"],
+      ["AKIAIOSFODNN7EXAMPLE", "AKIAIOSFODNN7"],
+      ["xoxb-123456789012-abcdefghij", "xoxb-123456789012"],
+      ["AIzaSyA1234567890abcdefghijklmnopqrstuv", "AIzaSyA1234567890"],
+      ["npm_abcdefghijklmnopqrstuvwxyz012345", "npm_abcdefghij"],
+      ["hf_abcdefghijklmnopqrstuvwxyz012345", "hf_abcdefghijkl"],
+      [["sk", "live", "abcdefghijklmnopqrstuvwxyz012345"].join("_"), ["sk", "live", "abcdefghijkl"].join("_")],
+      ["postgres://app:hunter2@db.example.com:5432/app", "hunter2"],
+      ["Private-Token: glpat-abcdef12-3456789abcdef", "glpat-abcdef12"],
+      ["DATABASE_URL=postgres://app:hunter2@db.example.com:5432/app", "hunter2"],
+      ["- password: correct horse battery staple", "horse battery staple"],
+      ["DB_PASSWORD=hunter2abc", "hunter2abc"],
+      ["export GITHUB_TOKEN=glpat-abcdef12-3456789abcdef", "glpat-abcdef12"],
+      ["SECRET_KEY=django-insecure-xyz123abc", "django-insecure"],
+      ["GOOGLE_CLIENT_SECRET=GOCSPX-abcDEF123-ghi", "GOCSPX-abcDEF123"],
+      ["OPENCODE_SERVER_PASSWORD=A1b2C3d4E5f6G7h8I9j0K1l2M3n4", "A1b2C3d4E5f6"],
+      ["server password A1b2C3d4E5f6G7h8I9j0K1l2M3n4", "A1b2C3d4E5f6"],
+      ["CF_API_TOKEN=abcDEF123ghi456jkl789mno012pqr3", "abcDEF123ghi456"],
+      ["tskey-auth-kskipcase-abcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyz"],
+      ["Cookie: session=abcDEF123ghi456jkl789mno", "abcDEF123ghi456"],
+      ["https://x.blob.core.windows.net/c?sv=2024-01-01&sig=abc%2FDEF%3D", "abc%2FDEF%3D"],
+    ]
+    for (const [text, value] of secrets) {
+      const r = redact(text)
+      expect(r.total).toBeGreaterThan(0)
+      expect(r.text).not.toContain(value)
+    }
+    expect(secrets).toHaveLength(28)
   })
 
   test("private key blocks are removed without leaving the body", () => {
@@ -268,6 +334,29 @@ describe("handoff writing", () => {
       expect(one.path).not.toBe(two.path)
       const mode = (await fs.stat(one.path)).mode & 0o777
       expect(mode).toBe(0o600)
+    }
+  })
+  test("a failed rename removes the temp file and returns a refusal that names no path", async () => {
+    const dir = tempDir()
+    const o = validateOptions({ outDir: dir }, ENV)
+    const failing = { ...fs, rename: async () => { throw Object.assign(new Error(`EACCES: permission denied, rename '${dir}/a' -> '${dir}/b'`), { code: "EACCES" }) } }
+    const result = await writeHandoff({ raw: { goal: "g", state: "s", next_steps: "n" }, meta: { sessionID: "ses_fail_123456" }, options: o, deps: { fs: failing as any, path: path as any, now: () => new Date("2026-12-26T15:00:00.000Z") } })
+    expect(result.ok).toBe(false)
+    if (!result.ok) {
+      expect(result.error).toContain("EACCES")
+      expect(result.error).not.toContain(dir)
+    }
+    expect((await fs.readdir(dir)).filter((name) => name.includes(".tmp-"))).toEqual([])
+  })
+  test("an unwritable outDir returns a refusal instead of throwing", async () => {
+    const dir = tempDir()
+    await fs.writeFile(join(dir, "file"), "x")
+    const o = validateOptions({ outDir: join(dir, "file", "nested") }, ENV)
+    const result = await writeHandoff({ raw: { goal: "g", state: "s", next_steps: "n" }, meta: { sessionID: "ses_fail_123456" }, options: o, deps: { fs: fs as any, path: path as any, now: () => new Date("2026-12-26T15:00:00.000Z") } })
+    expect(result.ok).toBe(false)
+    if (!result.ok) {
+      expect(result.error).toContain("ENOTDIR")
+      expect(result.error).not.toContain(dir)
     }
   })
   test("renders None recorded for optional empty sections and handles unknown model", () => {
