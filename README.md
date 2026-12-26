@@ -46,8 +46,8 @@ Options are validated strictly; unknown options or bad values fail plugin setup.
 
 ## Install and verify
 
-1. Copy `index.ts` and `src/` into a plugin directory outside auto-discovery, e.g. `~/.config/opencode/oracle-plugins/session-handoff/` (do not put it under auto-discovered `plugins/` while also adding a config entry: that loads the same id twice).
-2. Add the plugin entry `{"package": "./oracle-plugins/session-handoff", "options": {...}}` to global `opencode.json(c)` and reload. Confirm `GET /api/plugin?location[directory]=<dir>` lists `opencode.session-handoff` active.
+1. Copy `index.ts` and `src/` into a plugin directory outside auto-discovery, e.g. `~/.config/opencode/local-plugins/session-handoff/` (do not put it under auto-discovered `plugins/` while also adding a config entry: that loads the same id twice).
+2. Add the plugin entry `{"package": "./local-plugins/session-handoff", "options": {...}}` to global `opencode.json(c)` and reload. Confirm `GET /api/plugin?location[directory]=<dir>` lists `opencode.session-handoff` active.
 3. In a session near a threshold, check `session_handoff_status`; call `session_handoff_write` with your fields; then `session_rotate` with `confirm: true` (or `archive: false` first to preview the plan).
 
 Handoff files are local durable notes intended for the next session/operator; they are written atomically (temp file + rename) with mode 600, unique to the millisecond, and contain the session id/directory and redacted fields. Never put raw credentials in them; redaction covers common tokens/passwords/env dumps/headers/query secrets but is a safety net, not a guarantee. After a label followed by `:` or `=` it removes the rest of the line; inside a sentence it removes only a token that looks like a secret, so ordinary prose stays. A write that fails returns a refusal naming the error code (`EACCES`, `ENOTDIR`), never a path, and leaves no temporary file. The tool does not send prompts, credentials or network requests.

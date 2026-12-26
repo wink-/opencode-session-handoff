@@ -45,3 +45,4 @@ Make long-running session rotation safe and repeatable: warn before the context 
 ## Stage history
 
 - 2026-12-26: Chartered and built with context sentinel, handoff writer, rotation tool, tests and docs; stage `lab`.
+- 2026-12-26: Independent review hardening, isolated 2.6.7 load evidence, and `lab eval` pass; stage `evaluated`.

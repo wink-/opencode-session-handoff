@@ -15,16 +15,16 @@ src = sys.argv[1]
 openc = shutil.which("opencode") or os.path.join(os.path.expanduser("~"), ".opencode", "bin", "opencode")
 base = tempfile.mkdtemp(prefix="session-handoff-load-")
 try:
-    for d in ["home", "config/opencode/oracle-plugins/session-handoff", "data", "state", "cache", "run", "work", "tmp"]:
+    for d in ["home", "config/opencode/local-plugins/session-handoff", "data", "state", "cache", "run", "work", "tmp"]:
         os.makedirs(os.path.join(base, d), exist_ok=True)
-    dest = os.path.join(base, "config", "opencode", "oracle-plugins", "session-handoff")
+    dest = os.path.join(base, "config", "opencode", "local-plugins", "session-handoff")
     for f in ["index.ts", "package.json"]:
         p = os.path.join(src, f)
         if os.path.exists(p):
             shutil.copy2(p, os.path.join(dest, f))
     shutil.copytree(os.path.join(src, "src"), os.path.join(dest, "src"))
     with open(os.path.join(base, "config", "opencode", "opencode.json"), "w") as f:
-        json.dump({"$schema": "https://opencode.ai/config.json", "plugins": [{"package": "./oracle-plugins/session-handoff", "options": {"notify": False, "outDir": os.path.join(base, "handoffs")}}]}, f)
+        json.dump({"$schema": "https://opencode.ai/config.json", "plugins": [{"package": "./local-plugins/session-handoff", "options": {"notify": False, "outDir": os.path.join(base, "handoffs")}}]}, f)
     s = socket.socket(); s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]; s.close()
     env = {
         "HOME": os.path.join(base, "home"), "XDG_CONFIG_HOME": os.path.join(base, "config"),
