@@ -26,4 +26,5 @@ and rationale on the promotion PR or in `docs/`.
 Reviewer: Oracle (independent code review + release audit)
 Date: 2026-12-26
 Re-check: 2026-12-30 (estimate calibration/compaction, handoff verification and staleness gating, idempotent redaction; 43 tests)
+Re-check: 2026-12-30 (`/rotate` command, compaction event name, 2.7.0 isolated verification; 44 tests)
 Evidence links: `eval/results/`, `docs/log.md`

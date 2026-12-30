@@ -49,7 +49,7 @@ function rotateInstruction(args: string): string {
     "1. Call session_handoff_status. If there is no usable handoff on record or state changed since it was written, call session_handoff_write with goal, state, decisions, evidence, open_questions and next_steps. Include: current model, target model, automation IDs/session references pointing at this session, open tasks/PRs and evidence paths. Never include secrets.",
     `2. Target: ${target}.`,
     "3. Create a fresh replacement session for the same agent with the target model, in this session's directory, with a first prompt that names the handoff file path and asks the new session to read it, verify repo/ops state, and continue next_steps.",
-    "4. Retarget automations/session references from this session to the new session ID (PATCH /api/experimental/automation/{id}); record the new session ID in the handoff, daybook and ORACLE-STATE.",
+    "4. Retarget every reference to this session: each automation's action.to.session (PATCH /api/experimental/automation/{id}), session IDs quoted inside automation prompts (report targets), worker report targets and the ORACLE-STATE session map. Then record the new session ID in the handoff, daybook and ORACLE-STATE.",
     "5. Archive this session with session_rotate {confirm:true, handoffPath} only after the replacement is ready and retargeting is done. Verify the new session answers and report its session ID.",
     "Policy: planned model changes use handoff + fresh session, never a mid-task hot-swap; one main session is bound to one model.",
   ].join("\n")
@@ -165,7 +165,9 @@ export default Plugin.define({
       void (async () => {
         try {
           for await (const event of context.event!.subscribe({
-            types: ["session.step.ended", "session.compacted", "session.archived", "session.deleted"],
+            // Event names the server emits (checked on 2.7.0): an unknown name is ignored with one log line,
+            // which would silently disable that reset.
+            types: ["session.step.ended", "session.compaction.ended", "session.archived", "session.deleted"],
             signal: controller.signal,
           })) {
             const data = (event.data ?? {}) as Record<string, unknown>
@@ -175,7 +177,7 @@ export default Plugin.define({
               // The counts sit on the event, or on its step part.
               const tokens = (data.tokens ?? (data.part as { tokens?: SessionTokens } | undefined)?.tokens) as SessionTokens | undefined
               if (tokens && typeof tokens === "object") sentinel.noteStep(sessionID, tokens)
-            } else if (event.type === "session.compacted") {
+            } else if (event.type === "session.compaction.ended") {
               sentinel.noteCompacted(sessionID)
             } else if (event.type === "session.archived" || event.type === "session.deleted") {
               sentinel.forget(sessionID)
@@ -325,6 +327,8 @@ export default Plugin.define({
       )
     }
 
+    // `/rotate [target model]`: the server calls execute with { sessionID, prompt: { text }, delivery } (2.7.0;
+    // delivery defaults to steer). The command only sends the policy as a prompt; nothing rotates by itself.
     if (context.command?.transform) {
       const session = context.session as unknown as { prompt?: (input: any) => Promise<unknown> }
       if (typeof session.prompt === "function") {

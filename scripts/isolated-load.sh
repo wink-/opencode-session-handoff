@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Load this plugin in a disposable OpenCode server (fresh config/data under a temp dir, free local port).
-# Exits 0 only when GET /api/plugin reports the plugin active. Nothing of the host's own OpenCode is touched.
+# Exits 0 only when the isolated server reports the plugin active with no failed record, GET /api/command lists
+# rotate, and the server ignored none of the plugin's event subscriptions. Nothing of the host's own OpenCode is touched.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 command -v python3 >/dev/null 2>&1 || { echo "FAIL: python3 is not on PATH" >&2; exit 1; }
@@ -48,25 +49,46 @@ try:
         auth = "Basic " + base64.b64encode(("opencode:" + pw).encode()).decode()
         loc = urllib.parse.quote(os.path.join(base, "work"), safe="")
         active = False
+        failed = False
+        rows = []
         for _ in range(100):
             try:
                 req = urllib.request.Request(f"http://127.0.0.1:{port}/api/plugin?location[directory]={loc}", headers={"Authorization": auth})
                 with urllib.request.urlopen(req, timeout=5) as r:
-                    rows = json.loads(r.read()).get("data", [])
-                for row in rows:
-                    if row.get("id") == "opencode.session-handoff":
-                        active = row.get("state", {}).get("status") == "active"
-                if active: break
+                    rows = [row for row in json.loads(r.read()).get("data", []) if row.get("id") == "opencode.session-handoff"]
+                active = any(row.get("state", {}).get("status") == "active" for row in rows)
+                failed = any(row.get("state", {}).get("status") == "failed" for row in rows)
+                if active or failed: break
             except Exception:
                 pass
             time.sleep(0.4)
-        if active:
-            print("PASS: isolated OpenCode server lists opencode.session-handoff active")
-            sys.exit(0)
         text = open(log, errors="replace").read()
         interesting = "\n".join(line for line in text.splitlines() if any(k in line.lower() for k in ("session-handoff", "failed", "loading plugin", "error")))
-        print("FAIL: opencode.session-handoff not active in isolated server\n" + interesting[-3000:], file=sys.stderr)
-        sys.exit(1)
+        if not active or failed:
+            print("FAIL: opencode.session-handoff is not cleanly active in the isolated server (records: " + json.dumps([row.get("state") for row in rows]) + ")\n" + interesting[-3000:], file=sys.stderr)
+            sys.exit(1)
+        # /rotate listed proves ctx.command.transform and ctx.session.prompt exist on this server.
+        names = []
+        for _ in range(10):
+            try:
+                req = urllib.request.Request(f"http://127.0.0.1:{port}/api/command?location[directory]={loc}", headers={"Authorization": auth})
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    names = [row.get("name") for row in json.loads(r.read()).get("data", [])]
+                if "rotate" in names: break
+            except Exception:
+                pass
+            time.sleep(0.4)
+        if "rotate" not in names:
+            print("FAIL: GET /api/command does not list rotate (names: " + json.dumps(names) + ")", file=sys.stderr)
+            sys.exit(1)
+        # The server ignores an event type it does not know with a single log line: a renamed event would
+        # silently disable a reset.
+        ignored = [line for line in open(log, errors="replace").read().splitlines() if "ignoring unknown event types" in line and "opencode.session-handoff" in line]
+        if ignored:
+            print("FAIL: the server ignored event types this plugin subscribes to:\n" + "\n".join(ignored[-3:]), file=sys.stderr)
+            sys.exit(1)
+        print("PASS: isolated OpenCode server lists opencode.session-handoff active, /rotate listed, no ignored event subscriptions")
+        sys.exit(0)
     finally:
         proc.terminate()
         try: proc.wait(timeout=5)

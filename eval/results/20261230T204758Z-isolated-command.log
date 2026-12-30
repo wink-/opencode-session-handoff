@@ -1,0 +1,41 @@
+# Isolated command check: /rotate on OpenCode 2.7.0 (an aarch64 Linux host, 2026-12-30T20:47:58Z)
+# Throwaway server (fresh config/data/state under /tmp/opencode), plugin copied from this workspace at index.ts sha256 050e77c9b67efd3a0b359178ef7cd73caf50ec1a5c2ef0399efb802dadbd13c7, options {notify: true, outDir: <temp>}; outbound network blocked for the server so no model turn could act. Nothing of the host's own OpenCode was touched.
+# Observed at 2026-12-30T20:41:22Z with a dump plugin beside this one: ctx.command = {list, reload, transform}; typeof ctx.session.prompt = function; execute(input) received {sessionID, prompt: {text}, delivery: "steer"} for a POST without delivery and delivery "queue" when posted; GET /api/command listed init, review, goal, automation, probe, rotate. Before the fix the server logged: WARN "ignoring unknown event types" pluginID=opencode.session-handoff types=["session.compacted"].
+# Run of the final code below (JSON printed by the probe):
+{
+ "active": true,
+ "rotate_post": [
+  204,
+  null
+ ],
+ "user_message_keys": [
+  "data"
+ ],
+ "user_message_head": "{\"data\": {\"id\": \"msg_<isolated>\", \"time\": {\"created\": 1798663679776}, \"text\": \"The user ran /rotate zai-coding-plan/glm-5.4. Execute the approved session-rotation policy now, without unrelated work.\\n1. Call session_handoff_status. If there is no usable handoff on record or state changed since it was written, call session_handoff_write with goal, state, decisions, evidence, open_questions and next_steps. Include: current model, target model, automation IDs/session references pointing at this session, open tasks/PRs and evidence paths. Never include secrets.\\n2. Target: the requested target \\\"zai-coding-plan/glm-5.4\\\" (verify it exists and its context window is large enough).\\",
+ "has:The user ran /rotate zai-coding-plan/glm": true,
+ "has:Create a fresh replacement session": true,
+ "has:PATCH /api/experimental/automation/{id}": true,
+ "has:the requested target \"zai-coding-plan/gl": false,
+ "final_messages": [
+  {
+   "type": "assistant",
+   "outcome": null,
+   "finish": null,
+   "error": null,
+   "keys": [
+    "data"
+   ]
+  },
+  {
+   "type": "user",
+   "outcome": null,
+   "finish": null,
+   "error": null,
+   "keys": [
+    "data"
+   ]
+  }
+ ],
+ "log_notes": []
+}
+# Note: the last "has:" line is a false negative of the probe's own check (the dump is JSON-escaped, so the quotes around the model name differ); the message head above carries the line "2. Target: the requested target \"zai-coding-plan/glm-5.4\".

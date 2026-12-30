@@ -29,6 +29,7 @@ async function load(rawOptions?: Record<string, unknown>, opts: { limits?: numbe
   // The server's event stream, fed by `emit` and read by the plugin's subscriber.
   const events: Array<{ type: string; data?: Record<string, unknown> }> = []
   const options = { outDir: dir, log: (line: string) => lines.push(line), ...rawOptions }
+  let subscribed: string[] | undefined
   const ctx: any = {
     options,
     location: { directory: "/work" },
@@ -43,14 +44,14 @@ async function load(rawOptions?: Record<string, unknown>, opts: { limits?: numbe
     command: { async transform(cb: any) { cb({ add(definition: any) { commands[definition.name] = definition } }); return { dispose() {} } } },
     tool: { async transform(cb: any) { cb({ add(tool: any) { tools[tool.name] = tool } }); return { dispose() {} } } },
     experimental: { automation: { async list() { return opts.automations ?? [] } } },
-    event: { async *subscribe({ signal }: any) { while (!signal.aborted) { while (events.length) yield events.shift()!; await new Promise((resolve) => setTimeout(resolve, 1)) } } },
+    event: { async *subscribe({ types, signal }: any) { subscribed = types; while (!signal.aborted) { while (events.length) yield events.shift()!; await new Promise((resolve) => setTimeout(resolve, 1)) } } },
   }
   const cleanup = await plugin.setup(ctx)
   cleanups.push(cleanup)
   const emit = async (type: string, data: Record<string, unknown>) => { events.push({ type, data }); await new Promise((resolve) => setTimeout(resolve, 15)) }
   const run = (name: string, input: any, sessionID = "ses_test_123456", agent = opts.agent ?? "build") =>
     tools[name].execute(input, { sessionID, agent, messageID: "msg_x", id: "call_x", signal: new AbortController().signal })
-  return { hooks, tools, lines, entries, updates, commands, prompts, sessionInfo, run, cleanup, dir, emit }
+  return { hooks, tools, lines, entries, updates, commands, prompts, sessionInfo, run, cleanup, dir, emit, subscribed: () => subscribed }
 }
 
 describe("plugin wiring", () => {
@@ -74,8 +75,12 @@ describe("plugin wiring", () => {
     expect(f.prompts[0].text).toContain("session_handoff_write")
     expect(f.prompts[0].text).toContain("Create a fresh replacement session")
     expect(f.prompts[0].text).toContain("PATCH /api/experimental/automation/{id}")
+    expect(f.prompts[0].text).toContain("session IDs quoted inside automation prompts")
     await f.commands.rotate.execute({ sessionID: "ses_test_123456", prompt: { text: "" }, delivery: "queue" })
     expect(f.prompts[1].text).toContain("the same agent and model")
+    // The shape the server hands a command's execute on 2.7.0: prompt without parts, delivery defaults to steer.
+    await f.commands.rotate.execute({ sessionID: "ses_test_123456", prompt: { text: "" }, delivery: "steer" })
+    expect(f.prompts[2]).toEqual({ sessionID: "ses_test_123456", text: f.prompts[1].text, delivery: "steer" })
   })
   test("invalid options fail plugin setup", async () => {
     await expect(load({ warnAt: 2 })).rejects.toThrow(/warnAt/)
@@ -167,8 +172,10 @@ describe("plugin wiring", () => {
     expect(done.content).not.toContain("ses_test_123456")
     expect(f.updates).toEqual([{ sessionID: "ses_test_123456", archived: true }])
   })
-  test("step-ended and compacted events feed the sentinel; status explains the estimate", async () => {
+  test("step-ended and compaction-ended events feed the sentinel; status explains the estimate", async () => {
     const f = await load()
+    // Only names the server emits: 2.7.0 ignores an unknown event type with a single log line.
+    expect(f.subscribed()).toEqual(["session.step.ended", "session.compaction.ended", "session.archived", "session.deleted"])
     const request = (tokens: number) => f.hooks.context({ sessionID: "ses_test_123456", agent: "build", model: { providerID: "p", id: "m" }, system: [{ type: "text", text: "x".repeat(4 * tokens) }], messages: [], tools: {} })
     await request(700)
     const early = await f.run("session_handoff_status", {})
@@ -186,7 +193,7 @@ describe("plugin wiring", () => {
     expect(fed.content).toContain("source=the provider's last prompt count")
     expect(fed.content).toContain("steps=1")
     // Compaction: the event drops the stale count and the smaller request clears the warning.
-    await f.emit("session.compacted", { sessionID: "ses_test_123456" })
+    await f.emit("session.compaction.ended", { sessionID: "ses_test_123456" })
     await request(300)
     expect(f.entries.has("session-handoff.sentinel")).toBe(false)
     const after = await f.run("session_handoff_status", {})
