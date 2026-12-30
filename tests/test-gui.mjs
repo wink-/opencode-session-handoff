@@ -115,6 +115,8 @@ const press = (node) => node.props.onPress({ kind: "press", key: node.props.key 
 function createContext(options = {}) {
   const ui = makeUi(contract)
   const logic = loadCommonJS("../gui/rotate.js", (id) => { throw new Error(`unexpected require ${id}`) }, task)
+  // A wait that should have ended fails in 30 s instead of hanging for the wizard's 10 minutes.
+  logic.tuning.timeoutMs = 30_000
   const entry = loadCommonJS(
     "../gui/init.js",
     (id) => {
@@ -151,7 +153,9 @@ function createContext(options = {}) {
     sessions: {
       [OLD]: { id: OLD, title: "Old session", agent: "build", directory: "/work", model: { providerID: "prov", id: "cur" }, time: { busy: null, idle: 1 }, metadata: { keep: "me", "opencode.session-handoff": { note: "earlier" } } },
     },
-    messages: { [OLD]: [{ info: { role: "user" }, parts: [{ type: "text", text: "earlier" }] }] },
+    // GET /api/session/{id}/message answers {cursor, data} on 2.7.0, with items told apart by `type`:
+    // {type:"user", text}, {type:"assistant", content:[{type:"text", text}], finish, error?}, {type:"idle", outcome}.
+    messages: { [OLD]: [{ type: "user", text: "earlier", time: 1, id: "msg_0" }] },
     automations: [
       { id: "aut_1", name: "nightly", action: { type: "prompt", prompt: `Tell ${OLD} to run the check`, to: { session: OLD } } },
       { id: "aut_2", name: "other", action: { type: "prompt", prompt: "x", to: { session: "ses_test_other0001" } } },
@@ -172,6 +176,9 @@ function createContext(options = {}) {
     archived: false,
     sequence: 0,
   }
+  const item = (type, fields) => ({ type, time: state.now, id: `msg_${++state.sequence}`, ...fields })
+  const assistant = (text, extra = {}) => item("assistant", { content: text === null ? [] : [{ type: "text", text }], finish: text === null ? "error" : "stop", agent: "build", model: { providerID: "prov", id: "chat" }, ...extra })
+  const idle = (outcome) => item("idle", { outcome })
   const ok = (json) => ({ ok: true, status: 200, json })
   const noContent = () => ({ ok: true, status: 204, text: "" })
   const fail = (status, message) => ({ ok: false, status, json: { message } })
@@ -180,7 +187,9 @@ function createContext(options = {}) {
     const session = state.sessions[sessionID]
     return {
       sessionID, title: session.title, agent: session.agent, model: session.model ? `${session.model.providerID}/${session.model.id}` : null,
-      directory: session.directory, archived: state.archived && sessionID === OLD, idle: state.idle || !session.time.busy,
+      directory: session.directory, archived: state.archived && sessionID === OLD,
+      // The server's rule (src/rotate.ts isIdle): an idle timestamp that is not older than the last busy start.
+      idle: typeof session.time.idle === "number" && (typeof session.time.busy !== "number" || session.time.idle >= session.time.busy),
       level: "warn", ratio: 0.81, tokens: 8100, limit: 10000, recommendation: "handoff-now",
       handoff: state.handoff ? { path: state.handoff.path, exists: true, size: 4321, modifiedAt: state.handoff.modifiedAt, sessionID: OLD, problem: state.handoff.usable ? null : "stale", usable: state.handoff.usable, ageMs: state.now - state.handoff.modifiedAt } : null,
       text: `level=warn ratio=81% handoff=${state.handoff ? state.handoff.path : "none"}`,
@@ -191,6 +200,8 @@ function createContext(options = {}) {
     replacementPrompt: input.handoffPath ? `You are the replacement for session s-996821. Read ${input.handoffPath} first. Reply first with one line only: Ready: ${input.handoffPath}` : "TEMPLATE {{handoffPath}} {{oldAlias}}",
     replacementTemplate: "TEMPLATE {{handoffPath}} {{oldAlias}}",
     replyPrefix: "Ready: ",
+    // The server's clock (the fake's fixed `now`), never the Desktop's.
+    now: state.now,
   })
 
   async function request(method, path, body, scope) {
@@ -212,19 +223,26 @@ function createContext(options = {}) {
     const prompt = /^POST \/api\/session\/([^/]+)\/prompt$/.exec(route)
     if (prompt) {
       state.prompts.push({ sessionID: decodeURIComponent(prompt[1]), body: plain(body) })
-      state.messages[prompt[1]].push({ info: { role: "user" }, parts: [{ type: "text", text: body.text }] })
+      state.messages[prompt[1]].push(item("user", { text: body.text }))
       const session = state.sessions[prompt[1]]
       session.time.busy = state.now
       if (prompt[1] === OLD) {
         // The agent writes the handoff and finishes: the next status poll sees it, written after the ask.
-        if (state.agentWritesHandoff) state.handoff = { path: HANDOFF, modifiedAt: state.now + 1, usable: true }
+        if (state.agentWritesHandoff) {
+          state.handoff = { path: HANDOFF, modifiedAt: state.now + 1, usable: true }
+          state.messages[prompt[1]].push(assistant(HANDOFF))
+        }
+        state.messages[prompt[1]].push(idle(state.agentWritesHandoff ? "succeeded" : "succeeded"))
+        session.time.idle = state.now + 1
         session.time.busy = null
       } else if (state.replacementReplies) {
-        state.messages[prompt[1]].push({ info: { role: "assistant" }, parts: [{ type: "text", text: `Ready: ${HANDOFF}\nVerified the repo.` }] })
+        state.messages[prompt[1]].push(assistant(`Ready: ${HANDOFF}\nVerified the repo.`), idle("succeeded"))
+        session.time.idle = state.now + 1
         session.time.busy = null
       } else if (state.replacementFails) {
-        state.messages[prompt[1]].push({ info: { role: "assistant" }, parts: [{ type: "error", error: { name: "ProviderError" } }] })
-        session.outcome = "failed"
+        // The run fails with an assistant error item and an idle item whose outcome says so.
+        state.messages[prompt[1]].push(assistant(null, { error: { name: "ProviderError" } }), idle("failed"))
+        session.time.idle = state.now + 1
         session.time.busy = null
       }
       return ok({ data: { id: "msg_1" } })
@@ -240,7 +258,7 @@ function createContext(options = {}) {
       return session ? ok({ data: session }) : fail(404, "session not found")
     }
     const getMessages = /^GET \/api\/session\/([^/]+)\/message$/.exec(route)
-    if (getMessages) return ok({ data: state.messages[decodeURIComponent(getMessages[1])] })
+    if (getMessages) return ok({ cursor: null, data: state.messages[decodeURIComponent(getMessages[1])] })
     const patchAutomation = /^PATCH \/api\/experimental\/automation\/([^/]+)$/.exec(route)
     if (patchAutomation) {
       const id = decodeURIComponent(patchAutomation[1])
@@ -574,12 +592,15 @@ const openDialog = async (context, input = "") => {
   // Stale handoff: the server reports it unusable, so step 1 keeps waiting (and the session going idle
   // ends the wait with Retry); a refusal from the rotate RPC leaves the session unarchived and says why.
   const context = boot({ handoff: { path: HANDOFF, modifiedAt: Date.now() - 3 * 86_400_000, usable: false }, agentWritesHandoff: false })
+  const idleGrace = context.logic.tuning.idleMs
+  assert.equal(idleGrace, 15000, "a queued prompt can take a few seconds to start a run")
   context.logic.tuning.idleMs = 0
   try {
     let tree = await openDialog(context)
     assert.match(context.texts(tree), /unusable: stale/)
-    // The fake agent does not write a handoff for this run: the session is idle after the ask.
-    context.state.idle = true
+    // The fake agent does not write a handoff for this run: the session's timestamps say it went idle
+    // after the ask, although `time.busy` keeps the last run's start.
+    context.state.sessions[OLD].time = { created: 1, updated: 2, busy: Date.now() - 60_000, idle: Date.now() - 30_000 }
     press(context.find(tree, "rotate-ask-handoff"))
     await settle()
     assert.equal(context.store.get(OLD).handoff, null)
@@ -589,7 +610,7 @@ const openDialog = async (context, input = "") => {
     assert.equal(context.find(tree, "rotate-retry").props.text, "Retry")
     assert.equal(context.find(tree, "rotate-create-replacement").props.disabled, true)
   } finally {
-    context.logic.tuning.idleMs = 6000
+    context.logic.tuning.idleMs = idleGrace
   }
   // A handoff the server refuses at archive time: the RPC's refusal is shown, nothing is archived.
   const refused = boot({ rotateRefusal: "session_rotate refused: the handoff file is older than 1d; write a fresh handoff with session_handoff_write first" })
@@ -615,7 +636,9 @@ const openDialog = async (context, input = "") => {
   assert.equal(refused.state.sessions[OLD].metadata["opencode.session-handoff"].rotatedTo, NEW)
 }
 {
-  // Automation PATCH failure is reported per item; the others are still verified.
+  // Automation PATCH failure is reported per item, and it blocks the archive: a reference would be left
+  // pointing at an archived session. The dialog names it and offers Retry for step 3; a successful retry
+  // plans only what still points here and enables the archive.
   const context = boot({ failPatch: ["aut_3"] })
   let tree = await openDialog(context)
   press(context.find(tree, "rotate-ask-handoff"))
@@ -631,8 +654,27 @@ const openDialog = async (context, input = "") => {
   assert.match(text, /Repointed 1 of 2 automation\(s\)/)
   assert.match(text, /aut_1 \(nightly\): target and prompt — verified/)
   assert.match(text, /aut_3 \(prompt-only\): prompt — PATCH failed: Forbidden/)
-  // Step 3 ran, so the archive is allowed; the operator sees which reference still points at the old session.
+  assert.match(text, /Blocked: aut_3 \(prompt-only\) still points at this session\. Retry step 3 first/)
+  assert.match(text, /Step 3: 1 automation\(s\) still point at this session: aut_3 \(prompt-only\) \(PATCH failed: Forbidden\)/)
+  assert.equal(context.find(tree, "rotate-archive").props.disabled, true)
+  assert.equal(context.find(tree, "rotate-repoint-retry").props.text, "Retry repoint")
+  assert.equal(context.find(tree, "rotate-retry").props.text, "Retry")
+  assert.equal(context.store.get(OLD).errorStep, "repoint")
+  // Pressing the disabled archive button changes nothing: the confirm button never appears.
+  press(context.find(tree, "rotate-archive"))
+  assert.equal(context.findAll(context.render(), "rotate-confirm-archive").length, 0)
+  context.state.failPatch.clear()
+  const before = context.state.requests.length
+  press(context.find(tree, "rotate-repoint-retry"))
+  await settle()
+  tree = context.render()
+  assert.deepEqual(context.state.requests.slice(before).map(([m, p]) => `${m} ${p}`), ["GET /api/experimental/automation", "PATCH /api/experimental/automation/aut_3", "GET /api/experimental/automation/aut_3"], "the retry plans only the automation that still points here")
+  assert.match(context.texts(tree), /Repointed 2 of 2 automation\(s\)/)
+  assert.match(context.texts(tree), /aut_3 \(prompt-only\): prompt — verified/)
+  assert.doesNotMatch(context.texts(tree), /Blocked/)
+  assert.equal(context.store.get(OLD).error, "")
   assert.equal(context.find(tree, "rotate-archive").props.disabled, false)
+  assert.equal(context.findAll(tree, "rotate-retry").length, 0, "no error left to retry")
 }
 {
   // The replacement's run fails: step 2 reports the error finish; Retry waits again without re-creating
@@ -645,14 +687,14 @@ const openDialog = async (context, input = "") => {
   press(context.find(tree, "rotate-create-replacement"))
   await settle()
   tree = context.render()
-  assert.match(context.texts(tree), /The new session stopped before it answered: the session's run ended as failed/)
+  // The assistant error item comes first in the list; the idle item says the same (see the helpers block).
+  assert.match(context.texts(tree), /The new session stopped before it answered: the run reported an error: ProviderError/)
   assert.equal(context.store.get(OLD).replacement.answered, false)
   assert.equal(context.find(tree, "rotate-archive").props.disabled, true)
   assert.equal(context.find(tree, "rotate-repoint").props.disabled, true)
   // The run is repaired on the server (a new attempt answered); Retry waits again and sees it.
-  context.state.sessions[NEW].outcome = undefined
-  context.state.messages[NEW] = context.state.messages[NEW].filter((m) => !(m.parts || []).some((p) => p.type === "error"))
-  context.state.messages[NEW].push({ info: { role: "assistant" }, parts: [{ type: "text", text: `Ready: ${HANDOFF}` }] })
+  context.state.messages[NEW] = context.state.messages[NEW].filter((m) => m.type === "user")
+  context.state.messages[NEW].push({ type: "assistant", content: [{ type: "text", text: `Ready: ${HANDOFF}` }], finish: "stop", agent: "build", model: { providerID: "prov", id: "chat" }, time: Date.now(), id: "msg_late" })
   press(context.find(tree, "rotate-retry"))
   await settle()
   tree = context.render()
@@ -680,5 +722,42 @@ const openDialog = async (context, input = "") => {
 }
 
 if (process.env.DEBUG_GUI) console.log(JSON.stringify({requests: createContext({}).state.requests}, null, 0))
+// --- the 2.7.0 message shape, and the older one, read by the pure helpers --------------------------------
+{
+  const { logic } = boot({})
+  const assistant270 = { type: "assistant", content: [{ type: "text", text: "Ready: /h/x.md" }, { type: "tool", tool: "read" }], finish: "stop", agent: "build", model: { providerID: "p", id: "m" }, time: 2, id: "msg_2" }
+  assert.equal(logic.firstAssistantText([{ type: "user", text: "go", time: 1, id: "msg_1" }, assistant270]), "Ready: /h/x.md")
+  assert.equal(logic.firstAssistantText([{ type: "user", text: "go", time: 1, id: "msg_1" }]), null, "a user item is not an answer")
+  assert.equal(logic.firstAssistantText([{ type: "idle", outcome: "succeeded", time: 3, id: "msg_3" }]), null)
+  assert.equal(logic.firstAssistantText([{ info: { role: "assistant" }, parts: [{ type: "text", text: "older shape" }] }]), "older shape")
+  assert.equal(logic.failureOfRun({}, [assistant270, { type: "idle", outcome: "succeeded", time: 3, id: "msg_3" }]), "")
+  assert.equal(logic.failureOfRun({}, [{ type: "idle", outcome: "failed", time: 3, id: "msg_3" }]), "the session's run ended as failed")
+  assert.equal(logic.failureOfRun({}, [{ type: "assistant", content: [], error: { name: "ProviderError" }, time: 3, id: "msg_3" }]), "the run reported an error: ProviderError")
+  assert.equal(logic.failureOfRun({ outcome: "interrupted" }, []), "the session's run ended as interrupted")
+  assert.equal(logic.failureOfRun({ lastErrorStatus: 429 }, []), "the last request failed (HTTP 429)")
+}
+
+// --- a Desktop clock ahead of the server's: "written after the click" is judged on the server clock ---------
+{
+  const context = boot({})
+  // Any wait longer than the timeout fails fast here, so a regression shows as the timeout error.
+  context.logic.tuning.timeoutMs = 0
+  const realNow = Date.now
+  Date.now = () => realNow() + 5 * 60_000
+  try {
+    let tree = await openDialog(context)
+    press(context.find(tree, "rotate-ask-handoff"))
+    await settle()
+    assert.equal(context.store.get(OLD).handoff && context.store.get(OLD).handoff.path, HANDOFF, "the fresh handoff is accepted although the Desktop clock is five minutes ahead")
+    assert.equal(context.store.get(OLD).askedAt, context.state.now, "askedAt is the server's now")
+    assert.deepEqual(context.state.rpcCalls.find(([m]) => m === "policy"), ["policy", { target: "prov/cur" }])
+    assert.ok(context.store.get(OLD).askedLocalAt - context.store.get(OLD).askedAt >= 5 * 60_000, "the host clock is recorded for the wait")
+    tree = context.render()
+    assert.doesNotMatch(context.texts(tree), /No handoff was written/)
+  } finally {
+    Date.now = realNow
+  }
+}
+
 assert.equal(warns.length, 0, `the plugin warned: ${warns.join("; ")}`)
-console.log("GUI tests passed (opencode-session-handoff: /rotate wizard through four steps, fresh handoff, refusals, per-item PATCH result, prompt id replacement, resumable progress)")
+console.log("GUI tests passed (opencode-session-handoff: /rotate wizard through four steps, fresh handoff, refusals, per-item PATCH result, prompt id replacement, 2.7.0 message shape, archive blocked by a failed PATCH then retried, server-clock handoff check under a skewed Desktop clock, resumable progress)")

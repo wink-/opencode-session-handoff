@@ -48,7 +48,8 @@ The first `/rotate` under the agent-driven policy (a server command that sent th
 
 ## Consequences
 
-- Stale references and premature archives are prevented structurally: step 4 is disabled until the replacement answered and step 3 ran, and each repointed automation is read back and verified before the summary shows.
+- Stale references and premature archives are prevented structurally: step 4 is disabled until the replacement answered and every automation step 3 found was repointed and read back; a failed PATCH blocks the archive, is named in the dialog and offers Retry for step 3 (a retry plans only what still points at the old session and keeps the earlier results).
+- "Written after the click" is judged on the server's clock (`now` from the policy RPC) because Desktop and server can be different machines; the idle rule reads 2.7.0's `time.idle` against `time.busy`, which stays after a run.
 - Without the server plugin's RPC (older server, plugin not loaded) the dialog still shows the overview from HTTP but offers no archive and says so; it never archives through a bare `PATCH`.
 - Session ids inside documents, notes and other sessions' instructions cannot be found or edited by the wizard; the dialog lists them as a reminder after step 3.
 - The dialog's look and the slash/palette registration can only be confirmed in a real Desktop; the tests run the real `gui/*.js` against a strict mock host built from the release's declarations and type-check them against the declarations themselves.

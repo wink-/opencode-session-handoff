@@ -1,0 +1,17 @@
+eval/evaluate.sh run at 20261230T223401Z on branch feat/rotate-wizard (review fixes: 2.7.0 message shape, idle timestamps, archive blocked by failed repoints, server-clock now, 15 s idle grace)
+
+ 46 pass
+ 0 fail
+ 595 expect() calls
+Ran 46 tests across 2 files. [125.00ms]
+package tests passed (gui/plugin.toml opencode-session-handoff@0.3.0, contract 1.22, satisfies tests/contracts/plugin.schema.v2.6.7.json)
+GUI tests passed (opencode-session-handoff: /rotate wizard through four steps, fresh handoff, refusals, per-item PATCH result, prompt id replacement, 2.7.0 message shape, archive blocked by a failed PATCH then retried, server-clock handoff check under a skewed Desktop clock, resumable progress)
+okf_check: 4 markdown file(s), 2 concept(s), 0 error(s), 0 warning(s)
+PASS: objective evaluation
+evaluate.sh exit=0
+
+isolated-load.sh:
+PASS: isolated OpenCode server lists opencode.session-handoff active, wizard RPC answers, no server /rotate command, no ignored event subscriptions
+
+typecheck-gui.ts (v2.6.7 opencode.d.ts, tsc 7.1.2):
+typecheck passed

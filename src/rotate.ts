@@ -167,6 +167,12 @@ export function statusText(status: Status, handoff: string, limit: string): stri
   ].join("\n")
 }
 
+/** Whether a session's timestamps say it is idle: `idle` is set and not older than the last `busy` start. */
+export function isIdle(time: { busy?: number; idle?: number } | undefined): boolean {
+  if (!time || typeof time !== "object") return false
+  return typeof time.idle === "number" && Number.isFinite(time.idle) && (typeof time.busy !== "number" || time.idle >= time.busy)
+}
+
 /** The structured status the wizard's overview shows, next to the tool's text. */
 export interface SessionStatusView {
   sessionID: string
@@ -231,7 +237,9 @@ export async function sessionStatus(
     model,
     directory: session?.location?.directory ?? null,
     archived: !!session?.time?.archived,
-    idle: !session?.time?.busy,
+    // On 2.7.0 `time.busy` keeps the last run's start after the session went idle, so it alone says nothing;
+    // the session is idle when an idle timestamp exists and is not older than that start.
+    idle: isIdle(session?.time),
     level: status.level,
     ratio: status.ratio,
     tokens: status.tokens,

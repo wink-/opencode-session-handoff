@@ -37,7 +37,8 @@ async function load(rawOptions?: Record<string, unknown>, opts: { limits?: numbe
     model: { async list() { return { data: [{ providerID: "p", id: "m", limit: { context: opts.limits === undefined ? 1000 : opts.limits ?? undefined } }] } } },
     session: {
       async hook(name: string, handler: any) { hooks[name] = handler; return { dispose() {} } },
-      async get({ sessionID }: any) { return { ...(sessionInfo[sessionID] ?? { id: sessionID, location: { directory: "/work" } }), time: { archived: opts.hideArchived ? null : (archivedAt.get(sessionID) ?? null) } } },
+      // `time` keeps the busy/idle timestamps a test sets, as the server does; only `archived` is derived.
+      async get({ sessionID }: any) { return { ...(sessionInfo[sessionID] ?? { id: sessionID, location: { directory: "/work" } }), time: { ...(sessionInfo[sessionID]?.time ?? {}), archived: opts.hideArchived ? null : (archivedAt.get(sessionID) ?? null) } } },
       async update({ sessionID, archived }: any) { updates.push({ sessionID, archived }); if (archived) archivedAt.set(sessionID, 123); else archivedAt.delete(sessionID); sessionInfo[sessionID] = { ...(sessionInfo[sessionID] ?? { id: sessionID }), time: { archived: archivedAt.get(sessionID) ?? null } } },
       instructions: { entry: { async put({ key, value }: any) { entries.set(key, value) }, async remove({ key }: any) { entries.delete(key) } } },
       async prompt(input: any) { prompts.push(input); return { id: "msg_prompt" } },
@@ -86,6 +87,9 @@ describe("plugin wiring", () => {
     expect(bare.replacementPrompt).toContain("{{handoffPath}}")
     expect(bare.replacementPrompt).toContain("{{oldAlias}}")
     expect(bare.replyPrefix).toBe("Ready: ")
+    // The server's clock travels with the policy, so the wizard judges "written after the click" on one clock.
+    expect(Math.abs(bare.now - Date.now())).toBeLessThan(5000)
+    expect(f.rpc.definition.methods.policy.output.required).toContain("now")
     const targeted = await f.rpcCall("policy", { target: "prov/chat" })
     expect(targeted.handoffPrompt).toContain("(prov/chat)")
     expect(targeted.replacementPrompt).toBe(bare.replacementPrompt)
@@ -113,6 +117,19 @@ describe("plugin wiring", () => {
     expect(empty.recommendation).toBe("none")
     expect(empty.text).toContain("limit=unknown")
     expect(empty.text).toContain("recommendation=none")
+    // 2.7.0 keeps `time.busy` (the last run's start) after the session went idle: idle is the later timestamp.
+    expect(empty.idle).toBe(false)
+    f.sessionInfo.ses_test_123456.time = { created: 1, updated: 3, busy: 1000, idle: 2000 }
+    expect((await f.rpcCall("status", { sessionID: "ses_test_123456" })).idle).toBe(true)
+    f.sessionInfo.ses_test_123456.time = { created: 1, updated: 3, busy: 2000, idle: 1000 }
+    expect((await f.rpcCall("status", { sessionID: "ses_test_123456" })).idle).toBe(false)
+    f.sessionInfo.ses_test_123456.time = { created: 1, updated: 3, busy: 2000 }
+    expect((await f.rpcCall("status", { sessionID: "ses_test_123456" })).idle).toBe(false)
+    f.sessionInfo.ses_test_123456.time = { created: 1, updated: 3, idle: 2000 }
+    expect((await f.rpcCall("status", { sessionID: "ses_test_123456" })).idle).toBe(true)
+    f.sessionInfo.ses_test_123456.time = { created: 1, updated: 3 }
+    expect((await f.rpcCall("status", { sessionID: "ses_test_123456" })).idle).toBe(false)
+    delete f.sessionInfo.ses_test_123456.time
     await f.run("session_handoff_write", { goal: "g", state: "s", next_steps: "n" })
     const status = await f.rpcCall("status", { sessionID: "ses_test_123456" })
     expect(status.handoff.path).toMatch(/-handoff\.md$/)

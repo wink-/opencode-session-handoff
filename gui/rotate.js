@@ -24,8 +24,9 @@ const TIMEOUT_MS = 10 * 60 * 1000
 const FRESH_HANDOFF_MS = 30 * 60 * 1000
 /** Tolerated clock difference between the server's file system and the wizard for "written after the click". */
 const CLOCK_SKEW_MS = 2000
-/** The old session must report idle for this long, after the ask, before the wizard concludes it gave up. */
-const IDLE_MS = 6000
+/** The old session must report idle for this long, after the ask, before the wizard concludes it gave up: a
+ * queued prompt can take a few seconds to start a run. */
+const IDLE_MS = 15000
 
 const STEPS = ["handoff", "replacement", "repoint", "archive"]
 
@@ -121,33 +122,57 @@ function encodeId(id) {
   return encodeURIComponent(String(id))
 }
 
-/** The text of the first assistant message that has any, or null. */
+/** The text of a list of parts (`content` on 2.7.0, `parts` on older shapes): its text parts joined. */
+function textOf(parts) {
+  return (Array.isArray(parts) ? parts : [])
+    .filter((part) => part && typeof part === "object" && (part.type === "text" || part.type === undefined) && typeof part.text === "string")
+    .map((part) => part.text)
+    .join("\n")
+    .trim()
+}
+
+/**
+ * The text of the first assistant message that has any, or null.
+ *
+ * `GET /api/session/{id}/message` on 2.7.0 answers `{cursor, data}` with items told apart by `type`: an
+ * assistant item is `{type: "assistant", content: [{type: "text", text}], finish, agent, model, time, id}`, a
+ * user item `{type: "user", text, time, id}` and an idle item `{type: "idle", outcome, time, id}`. There is no
+ * `info.role` and no `parts`; that older shape is still read as a fallback.
+ */
 function firstAssistantText(messages) {
   for (const message of Array.isArray(messages) ? messages : []) {
     if (!message || typeof message !== "object") continue
+    if (message.type === "assistant") {
+      const text = textOf(message.content) || textOf(message.parts)
+      if (text) return text
+      continue
+    }
+    if (message.type !== undefined) continue
     const role = message.info && message.info.role
     if (role !== "assistant" && message.role !== "assistant") continue
-    const parts = Array.isArray(message.parts) ? message.parts : []
-    const text = parts
-      .filter((part) => part && (part.type === "text" || part.type === undefined) && typeof part.text === "string")
-      .map((part) => part.text)
-      .join("\n")
-      .trim()
+    const text = textOf(message.parts)
     if (text) return text
   }
   return null
 }
 
-/** Why a session's run ended badly, when the server says so: a failed outcome or an assistant error part. */
+/**
+ * Why a session's run ended badly, when the server says so: the session's own `outcome`, an idle item's
+ * `outcome` (2.7.0: `failed` or `interrupted`), an assistant item's `error` (or an older `parts` error), or
+ * the session's last failed request.
+ */
 function failureOfRun(sessionInfo, messages) {
   const outcome = sessionInfo && sessionInfo.outcome
   if (outcome === "failed" || outcome === "interrupted") return `the session's run ended as ${outcome}`
   for (const message of Array.isArray(messages) ? messages : []) {
-    for (const part of (Array.isArray(message && message.parts) ? message.parts : [])) {
-      if (part && part.type === "error" && part.error) {
-        const name = typeof part.error === "object" ? part.error.name || part.error.message : String(part.error)
-        if (name) return `the run reported an error: ${name}`
-      }
+    if (!message || typeof message !== "object") continue
+    if (message.type === "idle" && (message.outcome === "failed" || message.outcome === "interrupted")) {
+      return `the session's run ended as ${message.outcome}`
+    }
+    const error = message.error || (Array.isArray(message.parts) ? (message.parts.find((part) => part && part.type === "error") || {}).error : undefined)
+    if (error) {
+      const name = typeof error === "object" ? error.name || error.message : String(error)
+      if (name) return `the run reported an error: ${name}`
     }
   }
   if (sessionInfo && sessionInfo.lastErrorStatus) return `the last request failed (HTTP ${sessionInfo.lastErrorStatus})`
@@ -199,6 +224,7 @@ function verifyPatched(row, item, oldID) {
  * @property {string} Progress.target
  * @property {string} Progress.title
  * @property {number | null} Progress.askedAt
+ * @property {number | null} Progress.askedLocalAt
  * @property {{ path: string, modifiedAt: number | null, at: string } | null} Progress.handoff
  * @property {string} Progress.handoffError
  * @property {string} Progress.errorStep
@@ -217,6 +243,7 @@ function freshProgress(now, oldID, title) {
     target: "",
     title: typeof title === "string" ? title : "",
     askedAt: null,
+    askedLocalAt: null,
     handoff: null,
     handoffError: "",
     errorStep: "",
@@ -238,6 +265,7 @@ function normalizeProgress(value, now, oldID, title) {
     if (typeof value[key] === "string") out[key] = value[key]
   }
   if (typeof value.askedAt === "number") out.askedAt = value.askedAt
+  if (typeof value.askedLocalAt === "number") out.askedLocalAt = value.askedLocalAt
   if (value.handoff && typeof value.handoff.path === "string") out.handoff = { path: value.handoff.path, modifiedAt: typeof value.handoff.modifiedAt === "number" ? value.handoff.modifiedAt : null, at: typeof value.handoff.at === "string" ? value.handoff.at : "" }
   if (value.replacement && typeof value.replacement.id === "string") {
     out.replacement = { id: value.replacement.id, title: typeof value.replacement.title === "string" ? value.replacement.title : "", at: typeof value.replacement.at === "string" ? value.replacement.at : "", answered: value.replacement.answered === true, prompted: value.replacement.prompted === true, reply: typeof value.replacement.reply === "string" ? value.replacement.reply : "", error: typeof value.replacement.error === "string" ? value.replacement.error : "" }
@@ -249,16 +277,26 @@ function normalizeProgress(value, now, oldID, title) {
   return out
 }
 
+/** The automations of step 3 that still point at the old session: their PATCH failed or did not verify. */
+function failedRepoints(progress) {
+  return progress.repoint && Array.isArray(progress.repoint.items) ? progress.repoint.items.filter((item) => !item.ok) : []
+}
+
 /** Which steps are done. */
 function stepState(progress) {
   const replacementAnswered = !!(progress.replacement && progress.replacement.answered)
+  // Step 3 counts as done only when every automation it found was repointed and read back; a failed one
+  // would leave a reference pointing at an archived session.
+  const repointOk = !!progress.repoint && failedRepoints(progress).length === 0
   return {
     handoff: !!progress.handoff,
     replacement: replacementAnswered,
-    repoint: !!progress.repoint,
+    repoint: repointOk,
+    /** Step 3 ran but some automations still point at the old session. */
+    repointBlocked: !!progress.repoint && !repointOk,
     archive: !!progress.archive,
-    /** Step 4's button: the replacement answered, step 3 ran (or found nothing), nothing archived yet. */
-    canArchive: replacementAnswered && !!progress.repoint && !progress.archive,
+    /** Step 4's button: the replacement answered, every reference was repointed, nothing archived yet. */
+    canArchive: replacementAnswered && repointOk && !progress.archive,
   }
 }
 
@@ -435,8 +473,9 @@ class Wizard {
     const status = this.overview.status
     const handoff = status && status.handoff
     if (!handoff || !handoff.usable || !handoff.path || handoff.modifiedAt == null) return null
-    const age = this.host.now() - handoff.modifiedAt
-    return age <= this.tuning.freshMs ? { path: handoff.path, modifiedAt: handoff.modifiedAt } : null
+    // The server computes the age on its own clock; the host clock is only a fallback.
+    const age = typeof handoff.ageMs === "number" ? handoff.ageMs : this.host.now() - handoff.modifiedAt
+    return age <= this.tuning.freshMs ? { path: handoff.path, modifiedAt: handoff.modifiedAt, ageMs: age } : null
   }
 
   /** Asks the agent to write the handoff, then polls the server's status until a usable handoff written after
@@ -460,15 +499,19 @@ class Wizard {
       return
     }
     if (attempt !== this.attempt) return
-    const askedAt = this.host.now()
+    // The handoff file's modifiedAt is the server's clock, so "written after the click" is judged on that
+    // clock: the policy RPC returns the server's `now`. The host clock only measures how long we waited.
+    const askedLocalAt = this.host.now()
+    const askedAt = typeof prompts.now === "number" && Number.isFinite(prompts.now) ? prompts.now : askedLocalAt
     this.progress.askedAt = askedAt
+    this.progress.askedLocalAt = askedLocalAt
     this.progress.handoff = null
     this.progress.handoffError = ""
     this.save()
-    await this.pollHandoff(token, askedAt)
+    await this.pollHandoff(token, askedAt, askedLocalAt)
   }
 
-  async pollHandoff(token, askedAt) {
+  async pollHandoff(token, askedAt, askedLocalAt) {
     let idleSince = 0
     while (token === this.token) {
       const res = await this.rpc("status", { sessionID: this.session.id })
@@ -497,7 +540,7 @@ class Wizard {
       } else {
         idleSince = 0
       }
-      if (this.host.now() - askedAt >= this.tuning.timeoutMs) {
+      if (this.host.now() - askedLocalAt >= this.tuning.timeoutMs) {
         this.fail("handoff", "No handoff was written in 10 minutes. Retry asks the agent again.")
         return
       }
@@ -511,7 +554,7 @@ class Wizard {
     if (this.busy === "handoff" && this.progress.askedAt && !this.progress.handoff) {
       this.clearError()
       const token = ++this.token
-      void this.pollHandoff(token, this.progress.askedAt)
+      void this.pollHandoff(token, this.progress.askedAt, typeof this.progress.askedLocalAt === "number" ? this.progress.askedLocalAt : this.host.now())
     }
   }
 
@@ -654,21 +697,28 @@ class Wizard {
     const newID = this.progress.replacement ? this.progress.replacement.id : ""
     const plan = newID ? planAutomationPatches(rows, oldID, newID) : []
     this.overview.automations = rows
-    const items = []
+    // A retry keeps the earlier results: the automations that were repointed no longer appear in a fresh
+    // plan, but their verified status stays in the list.
+    const items = new Map()
+    for (const previous of this.progress.repoint ? this.progress.repoint.items : []) items.set(previous.id, previous)
+    const record = () => {
+      this.progress.repoint = { at: new Date(this.host.now()).toISOString(), items: [...items.values()], found: items.size }
+      this.save()
+    }
     for (const item of plan) {
       if (attempt !== this.attempt) return
       let ok = false
       let error = ""
       try {
         const patched = await this.request("PATCH", `/api/experimental/automation/${encodeId(item.id)}`, { action: item.action })
-      /** @type {any} */
-      const after = patched && patched.ok && patched.json && patched.json.data ? patched.json.data : null
-      if (!after) {
-        error = `PATCH failed: ${failureReason(patched)}`
-      } else {
-        const read = await this.request("GET", `/api/experimental/automation/${encodeId(item.id)}`)
         /** @type {any} */
-        const row = read && read.ok && read.json && read.json.data ? read.json.data : after
+        const after = patched && patched.ok && patched.json && patched.json.data ? patched.json.data : null
+        if (!after) {
+          error = `PATCH failed: ${failureReason(patched)}`
+        } else {
+          const read = await this.request("GET", `/api/experimental/automation/${encodeId(item.id)}`)
+          /** @type {any} */
+          const row = read && read.ok && read.json && read.json.data ? read.json.data : after
           error = verifyPatched(row, item, oldID)
           ok = !error
           if (!ok) error = `not verified: ${error}`
@@ -676,12 +726,19 @@ class Wizard {
       } catch (error_) {
         error = `PATCH failed: ${messageOf(error_)}`
       }
-      items.push({ id: item.id, name: item.name, changes: item.changes, ok, error })
-      this.progress.repoint = { at: new Date(this.host.now()).toISOString(), items, found: plan.length }
-      this.save()
+      items.set(item.id, { id: item.id, name: item.name, changes: item.changes, ok, error })
+      record()
     }
-    this.progress.repoint = { at: new Date(this.host.now()).toISOString(), items, found: plan.length }
     this.setBusy("")
+    const failed = failedRepoints(this.progress)
+    if (failed.length) {
+      // Not an error of the step's own request, but the archive stays blocked until these are repointed.
+      this.progress.error = `Step 3: ${failed.length} automation(s) still point at this session: ${failed.map((item) => `${item.id}${item.name ? ` (${item.name})` : ""} (${item.error || "not verified"})`).join(", ")}. Retry step 3 before archiving.`
+      this.progress.errorStep = "repoint"
+    } else {
+      this.progress.error = ""
+      this.progress.errorStep = ""
+    }
     this.save()
   }
 
@@ -710,7 +767,7 @@ class Wizard {
     this.setBusy("archive")
     const newID = this.progress.replacement ? this.progress.replacement.id : ""
     try {
-      if (!stepState(this.progress).canArchive || !newID) throw new Error("the archive is not ready: the replacement must have answered and step 3 must have run")
+      if (!stepState(this.progress).canArchive || !newID) throw new Error("the archive is not ready: the replacement must have answered and every automation must have been repointed (step 3)")
       const current = await this.request("GET", `/api/session/${encodeId(this.session.id)}`)
       if (attempt !== this.attempt) return
       /** @type {any} */
@@ -783,6 +840,7 @@ module.exports = {
   failureOfRun,
   planAutomationPatches,
   verifyPatched,
+  failedRepoints,
   freshProgress,
   normalizeProgress,
   stepState,

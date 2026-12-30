@@ -28,4 +28,5 @@ Date: 2026-12-26
 Re-check: 2026-12-30 (estimate calibration/compaction, handoff verification and staleness gating, idempotent redaction; 43 tests)
 Re-check: 2026-12-30 (`/rotate` command, compaction event name, 2.7.0 isolated verification; 44 tests)
 Re-check: 2026-12-30 (Desktop `/rotate` wizard: deterministic four-step rotation over RPC, server command removed for slash precedence, strict mock-host GUI tests and declarations type-check; 46 tests + GUI suites)
+Re-check: 2026-12-30 (review fixes: 2.7.0 message shape, idle timestamps, archive blocked by failed repoints, server-clock `now`, 15 s idle grace; regression tests fail without the fixes)
 Evidence links: `eval/results/`, `docs/log.md`

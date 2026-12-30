@@ -77,8 +77,8 @@ const RPC_STATUS_OUTPUT = {
 }
 const RPC_POLICY_OUTPUT = {
   type: "object",
-  properties: { handoffPrompt: { type: "string" }, replacementPrompt: { type: "string" }, replacementTemplate: { type: "string" }, replyPrefix: { type: "string" } },
-  required: ["handoffPrompt", "replacementPrompt", "replyPrefix"],
+  properties: { handoffPrompt: { type: "string" }, replacementPrompt: { type: "string" }, replacementTemplate: { type: "string" }, replyPrefix: { type: "string" }, now: { type: "number" } },
+  required: ["handoffPrompt", "replacementPrompt", "replyPrefix", "now"],
 }
 const RPC_ROTATE_OUTPUT = {
   type: "object",
@@ -299,7 +299,7 @@ export default Plugin.define({
             const status = sentinel.status(sessionID, sentinel.isExempt(agent))
             return sessionStatus(rotateDeps, sessionID, limitNote(status, limits))
           },
-          policy: async (input: any) => policy({ target: input?.target, handoffPath: input?.handoffPath, sessionID: input?.sessionID }),
+          policy: async (input: any) => policy({ target: input?.target, handoffPath: input?.handoffPath, sessionID: input?.sessionID }, Date.now()),
           rotate: async (input: any) => {
             const sessionID = rpcSessionID(input, "rotate")
             const result = await rotateSession(rotateDeps, { sessionID, confirm: input?.confirm, handoffPath: input?.handoffPath })

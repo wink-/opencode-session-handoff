@@ -60,13 +60,19 @@ export interface Policy {
   replacementTemplate: string
   /** The line prefix the replacement session answers with first. */
   replyPrefix: string
+  /**
+   * The server's clock (`Date.now()`, milliseconds) when the policy was served. The wizard compares the
+   * handoff file's `modifiedAt` (the server's file system) against it, so a Desktop clock that drifts from
+   * the server's cannot make a fresh handoff look too old.
+   */
+  now: number
 }
 
 /** What the wizard needs: both prompts for one rotation. */
-export function policy(input: { target?: unknown; handoffPath?: unknown; sessionID?: unknown } = {}): Policy {
+export function policy(input: { target?: unknown; handoffPath?: unknown; sessionID?: unknown } = {}, now: number = Date.now()): Policy {
   const target = typeof input.target === "string" && input.target.trim() ? input.target.trim() : null
   const handoffPath = typeof input.handoffPath === "string" && input.handoffPath.trim() ? input.handoffPath.trim() : ""
   const sessionID = typeof input.sessionID === "string" && input.sessionID.trim() ? input.sessionID.trim() : ""
   const filled = handoffPath && sessionID ? replacementPrompt({ handoffPath, oldSessionID: sessionID, target }) : REPLACEMENT_TEMPLATE
-  return { handoffPrompt: handoffPrompt(target), replacementPrompt: filled, replacementTemplate: REPLACEMENT_TEMPLATE, replyPrefix: REPLY_PREFIX }
+  return { handoffPrompt: handoffPrompt(target), replacementPrompt: filled, replacementTemplate: REPLACEMENT_TEMPLATE, replyPrefix: REPLY_PREFIX, now }
 }

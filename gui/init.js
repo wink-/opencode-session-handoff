@@ -211,7 +211,7 @@ module.exports = plugin.defineWindow((ctx) => {
     const handoffDetail = current.progress.handoff
       ? label(`Handoff: ${current.progress.handoff.path}`, { key: "rotate-handoff-detail" })
       : fresh
-        ? label(`A usable handoff written ${logic.agoText(current.host.now() - fresh.modifiedAt)} ago is on record: ${fresh.path}`, { key: "rotate-handoff-detail" })
+        ? label(`A usable handoff written ${logic.agoText(fresh.ageMs)} ago is on record: ${fresh.path}`, { key: "rotate-handoff-detail" })
         : label("Posts the handoff prompt to this session and waits for the agent to write the handoff file.", { key: "rotate-handoff-detail" })
     content.push(
       stepRow(
@@ -283,12 +283,13 @@ module.exports = plugin.defineWindow((ctx) => {
               label("Cannot be automated: session ids inside documents, notes and other sessions' instructions. Update those by hand.", { key: "rotate-repoint-reminder", selectable: true }),
             ])
           : label("Moves every automation whose target is this session to the new session, and reads each one back.", { key: "rotate-repoint-detail" }),
-        repoint
+        steps.repoint
           ? []
           : [
               ui.button({
-                key: "rotate-repoint",
-                text: "Repoint references",
+                key: repoint ? "rotate-repoint-retry" : "rotate-repoint",
+                // A retry plans only what still points here; the earlier results stay listed.
+                text: repoint ? "Retry repoint" : "Repoint references",
                 variant: "primary",
                 size: "small",
                 loading: current.busy === "repoint",
@@ -311,6 +312,8 @@ module.exports = plugin.defineWindow((ctx) => {
           ? label(archive.text, { key: "rotate-archive-detail" })
           : !steps.replacement
             ? label("Enabled once the replacement has answered.", { key: "rotate-archive-detail" })
+            : steps.repointBlocked
+              ? label(`Blocked: ${logic.failedRepoints(current.progress).map((item) => `${item.id}${item.name ? ` (${item.name})` : ""}`).join(", ")} still point${logic.failedRepoints(current.progress).length === 1 ? "s" : ""} at this session. Retry step 3 first; archiving now would leave them targeting an archived session.`, { key: "rotate-archive-detail", color: "status-danger" })
             : !steps.repoint
               ? label("Enabled once step 3 has run.", { key: "rotate-archive-detail" })
               : label("Marks this session as rotated, then archives it through the server's rotation gate (handoff checked again there).", { key: "rotate-archive-detail" }),
