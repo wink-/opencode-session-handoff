@@ -19,6 +19,8 @@ async function load(rawOptions?: Record<string, unknown>, opts: { limits?: numbe
   const lines: string[] = []
   const entries = new Map<string, string>()
   const updates: any[] = []
+  const commands: Record<string, any> = {}
+  const prompts: any[] = []
   const archivedAt = new Map<string, number>()
   const sessionInfo: Record<string, any> = {
     ses_test_123456: { id: "ses_test_123456", agent: "build", model: { providerID: "p", id: "m" }, location: { directory: "/work" }, time: { created: 1 } },
@@ -36,7 +38,9 @@ async function load(rawOptions?: Record<string, unknown>, opts: { limits?: numbe
       async get({ sessionID }: any) { return { ...(sessionInfo[sessionID] ?? { id: sessionID, location: { directory: "/work" } }), time: { archived: opts.hideArchived ? null : (archivedAt.get(sessionID) ?? null) } } },
       async update({ sessionID, archived }: any) { updates.push({ sessionID, archived }); if (archived) archivedAt.set(sessionID, 123); else archivedAt.delete(sessionID); sessionInfo[sessionID] = { ...(sessionInfo[sessionID] ?? { id: sessionID }), time: { archived: archivedAt.get(sessionID) ?? null } } },
       instructions: { entry: { async put({ key, value }: any) { entries.set(key, value) }, async remove({ key }: any) { entries.delete(key) } } },
+      async prompt(input: any) { prompts.push(input); return { id: "msg_prompt" } },
     },
+    command: { async transform(cb: any) { cb({ add(definition: any) { commands[definition.name] = definition } }); return { dispose() {} } } },
     tool: { async transform(cb: any) { cb({ add(tool: any) { tools[tool.name] = tool } }); return { dispose() {} } } },
     experimental: { automation: { async list() { return opts.automations ?? [] } } },
     event: { async *subscribe({ signal }: any) { while (!signal.aborted) { while (events.length) yield events.shift()!; await new Promise((resolve) => setTimeout(resolve, 1)) } } },
@@ -46,7 +50,7 @@ async function load(rawOptions?: Record<string, unknown>, opts: { limits?: numbe
   const emit = async (type: string, data: Record<string, unknown>) => { events.push({ type, data }); await new Promise((resolve) => setTimeout(resolve, 15)) }
   const run = (name: string, input: any, sessionID = "ses_test_123456", agent = opts.agent ?? "build") =>
     tools[name].execute(input, { sessionID, agent, messageID: "msg_x", id: "call_x", signal: new AbortController().signal })
-  return { hooks, tools, lines, entries, updates, sessionInfo, run, cleanup, dir, emit }
+  return { hooks, tools, lines, entries, updates, commands, prompts, sessionInfo, run, cleanup, dir, emit }
 }
 
 describe("plugin wiring", () => {
@@ -57,6 +61,21 @@ describe("plugin wiring", () => {
     expect(Object.keys(f.tools).sort()).toEqual(["session_handoff_status", "session_handoff_write", "session_rotate"])
     expect(f.lines[0]).toContain("active")
     expect(f.lines[1]).toBeUndefined()
+  })
+  test("registers the /rotate slash command and sends the rotation policy instruction", async () => {
+    const f = await load()
+    expect(Object.keys(f.commands)).toEqual(["rotate"])
+    expect(f.commands.rotate.description).toContain("rotate")
+    await f.commands.rotate.execute({ sessionID: "ses_test_123456", prompt: { text: "opencode-go/glm-5.4", parts: [] }, delivery: "queue" })
+    expect(f.prompts.length).toBe(1)
+    expect(f.prompts[0].sessionID).toBe("ses_test_123456")
+    expect(f.prompts[0].delivery).toBe("queue")
+    expect(f.prompts[0].text).toContain("/rotate opencode-go/glm-5.4")
+    expect(f.prompts[0].text).toContain("session_handoff_write")
+    expect(f.prompts[0].text).toContain("Create a fresh replacement session")
+    expect(f.prompts[0].text).toContain("PATCH /api/experimental/automation/{id}")
+    await f.commands.rotate.execute({ sessionID: "ses_test_123456", prompt: { text: "" }, delivery: "queue" })
+    expect(f.prompts[1].text).toContain("the same agent and model")
   })
   test("invalid options fail plugin setup", async () => {
     await expect(load({ warnAt: 2 })).rejects.toThrow(/warnAt/)

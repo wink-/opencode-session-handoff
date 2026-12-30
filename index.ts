@@ -21,6 +21,7 @@ type AnyContext = {
   }
   event?: { subscribe(options?: { types?: string[]; signal?: AbortSignal }): AsyncIterable<ServerEvent> }
   tool?: { transform(callback: (editor: { add(tool: any): void }) => void): Promise<{ dispose?: () => void | Promise<void> }> }
+  command?: { transform(callback: (editor: { add(definition: any): void }) => void): Promise<{ dispose?: () => void | Promise<void> }> }
   experimental?: { automation?: { list(): Promise<unknown> } }
 }
 
@@ -40,6 +41,19 @@ const deps: HandoffDeps = {
 }
 
 const SYSTEM = "You are an OpenCode session nearing its context limit. Write a concise structured handoff before rotating: goal, state, decisions, evidence (paths/commands), open questions, next steps. Never include secrets, tokens or passwords."
+
+function rotateInstruction(args: string): string {
+  const target = args ? `the requested target "${args}" (verify it exists and its context window is large enough)` : "the same agent and model unless the handoff or user says otherwise"
+  return [
+    `The user ran /rotate${args ? " " + args : ""}. Execute the approved session-rotation policy now, without unrelated work.`,
+    "1. Call session_handoff_status. If there is no usable handoff on record or state changed since it was written, call session_handoff_write with goal, state, decisions, evidence, open_questions and next_steps. Include: current model, target model, automation IDs/session references pointing at this session, open tasks/PRs and evidence paths. Never include secrets.",
+    `2. Target: ${target}.`,
+    "3. Create a fresh replacement session for the same agent with the target model, in this session's directory, with a first prompt that names the handoff file path and asks the new session to read it, verify repo/ops state, and continue next_steps.",
+    "4. Retarget automations/session references from this session to the new session ID (PATCH /api/experimental/automation/{id}); record the new session ID in the handoff, daybook and ORACLE-STATE.",
+    "5. Archive this session with session_rotate {confirm:true, handoffPath} only after the replacement is ready and retargeting is done. Verify the new session answers and report its session ID.",
+    "Policy: planned model changes use handoff + fresh session, never a mid-task hot-swap; one main session is bound to one model.",
+  ].join("\n")
+}
 
 /** One automation of the rotation list: its id, its name and its directory when the server reports them. */
 function automationLabel(row: { id?: unknown; name?: unknown; directory?: unknown }): string {
@@ -309,6 +323,29 @@ export default Plugin.define({
           })
         }),
       )
+    }
+
+    if (context.command?.transform) {
+      const session = context.session as unknown as { prompt?: (input: any) => Promise<unknown> }
+      if (typeof session.prompt === "function") {
+        registrations.push(
+          await context.command.transform((editor) => {
+            editor.add({
+              name: "rotate",
+              description: "hand off this session and rotate to a fresh session (optional target model)",
+              execute: async (input: any) => {
+                const args = String(input?.prompt?.text ?? "").trim()
+                await session.prompt!({
+                  ...input.prompt,
+                  sessionID: input.sessionID,
+                  text: rotateInstruction(args),
+                  delivery: input.delivery,
+                })
+              },
+            })
+          }),
+        )
+      }
     }
 
     log("active", { warnAt: options.warnAt, criticalAt: options.criticalAt, notify: options.notify, exempt: options.exemptAgents.length })
