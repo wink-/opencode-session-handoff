@@ -1,0 +1,10 @@
+id = "opencode-session-handoff"
+name = "Session handoff"
+version = "0.3.0"
+contract = "1.22"
+description = "A /rotate slash command that opens a dialog and rotates the session step by step: handoff, replacement, repoint references, archive."
+capabilities = ["server-write", "server-rpc"]
+
+[[stores]]
+name = "rotate"
+scope = "session"
