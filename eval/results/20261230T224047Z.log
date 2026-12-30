@@ -1,0 +1,15 @@
+project: opencode-session-handoff
+command: bash eval/evaluate.sh
+time_utc: 2026-12-30T22:40:47Z
+exit_code: 0
+---- output ----
+bun test v1.4.5 (a7733435c)
+
+ 47 pass
+ 0 fail
+ 605 expect() calls
+Ran 47 tests across 2 files. [138.00ms]
+package tests passed (gui/plugin.toml opencode-session-handoff@0.3.0, contract 1.22, satisfies tests/contracts/plugin.schema.v2.6.7.json)
+GUI tests passed (opencode-session-handoff: /rotate wizard through four steps, fresh handoff, refusals, per-item PATCH result, prompt id replacement, 2.7.0 message shape, archive blocked by a failed PATCH then retried, server-clock handoff check under a skewed Desktop clock, resumable progress)
+okf_check: 4 markdown file(s), 2 concept(s), 0 error(s), 0 warning(s)
+PASS: objective evaluation
