@@ -5,8 +5,10 @@ import { homedir } from "node:os"
 import * as nodePath from "node:path"
 import { validateOptions, type Options } from "./src/options.ts"
 import { estimateContext, LimitCache } from "./src/estimate.ts"
-import { Sentinel, INSTRUCTION_KEY, sessionAlias } from "./src/sentinel.ts"
-import { findLatestHandoff, handoffProblem, inspectHandoff, writeHandoff, type HandoffFileInfo } from "./src/handoff.ts"
+import { Sentinel, INSTRUCTION_KEY } from "./src/sentinel.ts"
+import { findLatestHandoff, inspectHandoff, writeHandoff } from "./src/handoff.ts"
+import { automationsFor, rotateSession, sessionStatus, type RotateDeps } from "./src/rotate.ts"
+import { policy, type Policy } from "./src/policy.ts"
 import type { ContextEvent, HandoffDeps, ServerEvent, SessionInfoLike, SessionTokens, ToolExecutorContext } from "./src/types.ts"
 
 type AnyContext = {
@@ -23,6 +25,7 @@ type AnyContext = {
   tool?: { transform(callback: (editor: { add(tool: any): void }) => void): Promise<{ dispose?: () => void | Promise<void> }> }
   command?: { transform(callback: (editor: { add(definition: any): void }) => void): Promise<{ dispose?: () => void | Promise<void> }> }
   experimental?: { automation?: { list(): Promise<unknown> } }
+  rpc?: { register(definition: any, handlers: Record<string, (input: any, context?: any) => any>): Promise<{ dispose?: () => void | Promise<void> }> | { dispose?: () => void | Promise<void> } }
 }
 
 const deps: HandoffDeps = {
@@ -40,75 +43,64 @@ const deps: HandoffDeps = {
   now: () => new Date(),
 }
 
-const SYSTEM = "You are an OpenCode session nearing its context limit. Write a concise structured handoff before rotating: goal, state, decisions, evidence (paths/commands), open questions, next steps. Never include secrets, tokens or passwords."
-
-function rotateInstruction(args: string): string {
-  const target = args ? `the requested target "${args}" (verify it exists and its context window is large enough)` : "the same agent and model unless the handoff or user says otherwise"
-  return [
-    `The user ran /rotate${args ? " " + args : ""}. Execute the approved session-rotation policy now, without unrelated work.`,
-    "1. Call session_handoff_status. If there is no usable handoff on record or state changed since it was written, call session_handoff_write with goal, state, decisions, evidence, open_questions and next_steps. Include: current model, target model, automation IDs/session references pointing at this session, open tasks/PRs and evidence paths. Never include secrets.",
-    `2. Target: ${target}.`,
-    "3. Create a fresh replacement session for the same agent with the target model, in this session's directory, with a first prompt that names the handoff file path and asks the new session to read it, verify repo/ops state, and continue next_steps.",
-    "4. Retarget every reference to this session: each automation's action.to.session (PATCH /api/experimental/automation/{id}), session IDs quoted inside automation prompts (report targets), worker report targets and the ORACLE-STATE session map. Then record the new session ID in the handoff, daybook and ORACLE-STATE.",
-    "5. Archive this session with session_rotate {confirm:true, handoffPath} only after the replacement is ready and retargeting is done. Verify the new session answers and report its session ID.",
-    "Policy: planned model changes use handoff + fresh session, never a mid-task hot-swap; one main session is bound to one model.",
-  ].join("\n")
-}
-
-/** One automation of the rotation list: its id, its name and its directory when the server reports them. */
-function automationLabel(row: { id?: unknown; name?: unknown; directory?: unknown }): string {
-  const id = row.id === undefined || row.id === null ? "unknown" : String(row.id)
-  const name = typeof row.name === "string" && row.name.trim() ? ` (${row.name.trim()})` : ""
-  const directory = typeof row.directory === "string" && row.directory.trim() ? ` [${row.directory.trim()}]` : ""
-  return `${id}${name}${directory}`
-}
-
-/** A duration in the largest unit that keeps it above one: `40m`, `3h`, `2d`. */
-function agoText(ms: number): string {
-  if (ms < 60_000) return `${Math.max(0, Math.round(ms / 1000))}s`
-  if (ms < 3_600_000) return `${Math.round(ms / 60_000)}m`
-  if (ms < 86_400_000) return `${Math.round(ms / 3_600_000)}h`
-  return `${Math.round(ms / 86_400_000)}d`
-}
-
 function limitNote(status: ReturnType<Sentinel["status"]>, limits: LimitCache): string {
   if (status.ratio !== null || status.model === null) return ""
   const reason = limits.explain(status.model === "" ? { providerID: "", id: "" } : { providerID: status.model.split("/")[0], id: status.model.split("/").slice(1).join("/") })
   return reason === "model-not-listed" ? " (the model is not in the model list, so no ratio can be computed)" : reason === "list-unavailable" ? " (the model list could not be read, so no ratio can be computed)" : ""
 }
 
-/** The handoff line of a status: path, size, age, and whether it could still carry a rotation. */
-function handoffText(path: string | null, info: HandoffFileInfo | null, now: number, maxAgeMs: number): string {
-  if (!path) return "none"
-  if (!info || !info.exists) return `${path} (missing)`
-  const parts: string[] = []
-  if (info.size !== null) parts.push(`${info.size} bytes`)
-  if (info.modifiedAt !== null) parts.push(`written ${agoText(now - info.modifiedAt)} ago`)
-  const problem = handoffProblem(info, now, maxAgeMs)
-  parts.push(problem ? `unusable: ${problem}` : "usable for rotation")
-  return `${path} (${parts.join(", ")})`
-}
-
-function statusText(status: ReturnType<Sentinel["status"]>, handoff: string, limit: string): string {
-  const ratio = status.ratio === null ? "unknown" : `${Math.round(status.ratio * 100)}%`
-  const calibration = status.calibration === null ? "none yet" : `x${status.calibration.toFixed(2)}`
-  const source = {
-    none: "no request measured yet",
-    payload: "payload estimate only (the provider has not reported a step)",
-    calibrated: "payload estimate scaled by the provider's prompt counts so far",
-    provider: "the provider's last prompt count (larger than the estimate)",
-  }[status.source]
-  const lastRequest = status.lastSeenAt === null ? "never" : new Date(status.lastSeenAt).toISOString()
-  return [
-    `level=${status.level} tokens=${status.tokens ?? "unknown"} limit=${status.limit ?? "unknown"}${limit} ratio=${ratio} warnAt=${status.warnAt} criticalAt=${status.criticalAt} recommendation=${status.recommendation}`,
-    `model=${status.model ?? "unknown"} notified=${status.notified} notify=${status.notify} observedInput=${status.observedInput ?? "unknown"}`,
-    `estimate=${status.estimate ?? "unknown"} calibration=${calibration} source=${source} steps=${status.steps} lastRequest=${lastRequest}`,
-    `handoff=${handoff} stepsSinceHandoff=${status.stepsSinceHandoff ?? "no handoff on record"}`,
-  ].join("\n")
-}
-
 function schemaField(): Record<string, unknown> {
   return { anyOf: [{ type: "string" }, { type: "array", items: { type: "string" } }] }
+}
+
+const RPC_ID = "opencode.session-handoff"
+const RPC_SESSION_INPUT = { type: "object", properties: { sessionID: { type: "string" } }, required: ["sessionID"], additionalProperties: false }
+const RPC_POLICY_INPUT = { type: "object", properties: { target: { type: "string" }, handoffPath: { type: "string" }, sessionID: { type: "string" } }, additionalProperties: false }
+const RPC_ROTATE_INPUT = { type: "object", properties: { sessionID: { type: "string" }, confirm: { type: "boolean" }, handoffPath: { type: "string" } }, required: ["sessionID", "confirm"], additionalProperties: false }
+const HANDOFF_VIEW = {
+  type: "object",
+  properties: {
+    path: { type: "string" }, exists: { type: "boolean" }, size: { type: ["integer", "null"] }, modifiedAt: { type: ["number", "null"] },
+    sessionID: { type: ["string", "null"] }, problem: { type: ["string", "null"] }, usable: { type: "boolean" }, ageMs: { type: ["number", "null"] },
+  },
+  required: ["path", "exists", "usable", "problem"],
+}
+const RPC_STATUS_OUTPUT = {
+  type: "object",
+  properties: {
+    sessionID: { type: "string" }, title: { type: ["string", "null"] }, agent: { type: ["string", "null"] }, model: { type: ["string", "null"] },
+    directory: { type: ["string", "null"] }, archived: { type: "boolean" }, idle: { type: "boolean" }, level: { type: "string" },
+    ratio: { type: ["number", "null"] }, tokens: { type: ["number", "null"] }, limit: { type: ["number", "null"] }, recommendation: { type: "string" },
+    handoff: { anyOf: [HANDOFF_VIEW, { type: "null" }] }, text: { type: "string" },
+  },
+  required: ["sessionID", "level", "ratio", "handoff", "usable", "text"],
+}
+const RPC_POLICY_OUTPUT = {
+  type: "object",
+  properties: { handoffPrompt: { type: "string" }, replacementPrompt: { type: "string" }, replacementTemplate: { type: "string" }, replyPrefix: { type: "string" } },
+  required: ["handoffPrompt", "replacementPrompt", "replyPrefix"],
+}
+const RPC_ROTATE_OUTPUT = {
+  type: "object",
+  properties: { ok: { type: "boolean" }, archived: { type: "boolean" }, content: { type: "string" }, handoffPath: { type: ["string", "null"] }, automationIDs: { type: "array", items: { type: "string" } }, automationListError: { type: "boolean" } },
+  required: ["ok", "archived", "content"],
+}
+
+/** The session an RPC call names: a non-empty string, or a refusal. */
+function rpcSessionID(input: unknown, method: string): string {
+  const id = (input as { sessionID?: unknown } | null | undefined)?.sessionID
+  if (typeof id !== "string" || !id.trim()) throw new Error(`${method} requires sessionID`)
+  return id.trim()
+}
+
+/** The agent a session runs as, for the sentinel's exemption; empty when the server does not say. */
+async function rpcAgentOf(get: (input: { sessionID: string }) => Promise<SessionInfoLike>, sessionID: string): Promise<string> {
+  try {
+    const session = (await get({ sessionID })) as { agent?: unknown } | undefined
+    return typeof session?.agent === "string" ? session.agent : ""
+  } catch {
+    return ""
+  }
 }
 
 export default Plugin.define({
@@ -125,6 +117,19 @@ export default Plugin.define({
     const log = options.log
     const limits = new LimitCache(() => context.model.list({ types: ["chat"] }), options.limitCacheMs, () => Date.now())
     const sentinel = new Sentinel(options, (model) => limits.get(model))
+    const rotateDeps: RotateDeps = {
+      session: context.session,
+      sentinel,
+      automations: context.experimental?.automation,
+      options,
+      deps,
+      recordedHandoff,
+      clearWarning: async (sessionID) => {
+        if (!options.notify) return
+        try { await context.session.instructions.entry.remove({ sessionID, key: INSTRUCTION_KEY }) } catch {}
+      },
+      now: () => Date.now(),
+    }
 
     const registrations: Array<{ dispose?: () => void | Promise<void> }> = []
     const controller = new AbortController()
@@ -243,10 +248,8 @@ export default Plugin.define({
             execute: async (_input: any, toolContext: ToolExecutorContext) => {
               const sessionID = toolContext?.sessionID
               if (!sessionID) return { content: "session_handoff_status refused: no session in tool context" }
-              const status = sentinel.status(sessionID, sentinel.isExempt(String(toolContext?.agent ?? "")))
-              const path = (await recordedHandoff(sessionID))?.path ?? null
-              const info = path ? await inspectHandoff(deps, path) : null
-              return { content: statusText(status, handoffText(path, info, Date.now(), options.maxHandoffAgeMs), limitNote(status, limits)) }
+              const view = await sessionStatus(rotateDeps, sessionID, limitNote(sentinel.status(sessionID, sentinel.isExempt(String(toolContext?.agent ?? ""))), limits))
+              return { content: view.text }
             },
           })
           editor.add({
@@ -266,90 +269,46 @@ export default Plugin.define({
             execute: async (input: any, toolContext: ToolExecutorContext) => {
               const sessionID = toolContext?.sessionID
               if (!sessionID) return { content: "session_rotate refused: no session in tool context" }
-              if (input?.confirm !== true) return { content: "session_rotate refused: confirm:true is required" }
-              let current: SessionInfoLike | undefined
-              try { current = await context.session.get({ sessionID }) } catch {}
-              if (current?.time?.archived) {
-                return { content: `session_rotate: this session is already archived (at ${new Date(current.time.archived).toISOString()}); nothing to do. Retarget automations manually.` }
-              }
-              let handoffPath: string | null = sentinel.handoffPath(sessionID)
-              if (typeof input?.handoffPath === "string" && input.handoffPath.trim()) handoffPath = nodePath.resolve(input.handoffPath.trim())
-              if (!handoffPath) handoffPath = (await recordedHandoff(sessionID))?.path ?? null
-              if (!handoffPath) return { content: "session_rotate refused: write a handoff with session_handoff_write first" }
-              const root = options.outDir.endsWith(nodePath.sep) ? options.outDir : options.outDir + nodePath.sep
-              if (!handoffPath.startsWith(root)) return { content: "session_rotate refused: handoffPath must be inside the configured outDir" }
-              // The file is read back before anything is archived: it must be there, hold text, belong to this
-              // session, and be no older than `maxHandoffAgeMs`.
-              const info = await inspectHandoff(deps, handoffPath)
-              const problem = handoffProblem(info, Date.now(), options.maxHandoffAgeMs)
-              if (problem) {
-                const why = problem === "stale" ? `older than ${agoText(options.maxHandoffAgeMs)}` : problem
-                return { content: `session_rotate refused: the handoff file is ${why}; write a fresh handoff with session_handoff_write first` }
-              }
-              if (info.sessionID && info.sessionID !== sessionID) return { content: "session_rotate refused: the handoff file belongs to another session" }
-              let automationIDs: string[] = []
-              let automationListError = false
-              try {
-                const listed = await context.experimental?.automation?.list?.()
-                const rows = Array.isArray(listed) ? listed : (listed as any)?.data
-                if (!Array.isArray(rows)) throw new Error("unavailable")
-                automationIDs = rows
-                  .filter((row: any) => row?.action?.to?.session === sessionID || row?.sessionID === sessionID)
-                  .map(automationLabel)
-              } catch {
-                automationListError = true
-              }
-              const automations = automationListError ? "could not be listed (check manually)" : automationIDs.length > 0 ? automationIDs.join("; ") : "none found"
-              if (input?.archive === false) {
-                return { content: `Rotation plan (not archived): handoff=${handoffPath}; automations pointing at this session=${automations}. Retarget automations manually, then call session_rotate with confirm:true.` }
-              }
-              // The warning has done its job; it should not linger in an archived session.
-              if (options.notify) {
-                try { await context.session.instructions.entry.remove({ sessionID, key: INSTRUCTION_KEY }) } catch {}
-              }
-              try {
-                await context.session.update({ sessionID, archived: true })
-              } catch {
-                return { content: "session_rotate failed: session.update(archived:true) errored; the session was not confirmed archived" }
-              }
-              let archived = false
-              try {
-                const after = await context.session.get({ sessionID })
-                archived = !!after?.time?.archived
-              } catch {}
-              if (!archived) return { content: "session_rotate failed: archive was not confirmed; handoff kept" }
-              sentinel.forget(sessionID)
-              log("rotated")
-              return { content: `Archived session (${sessionAlias(sessionID)}). Handoff=${handoffPath}. Automations to retarget manually=${automations}.` }
+              const result = await rotateSession(rotateDeps, { sessionID, ...input })
+              if (result.changed) log("rotated")
+              return { content: result.content }
             },
           })
         }),
       )
     }
 
-    // `/rotate [target model]`: the server calls execute with { sessionID, prompt: { text }, delivery } (2.7.0;
-    // delivery defaults to steer). The command only sends the policy as a prompt; nothing rotates by itself.
-    if (context.command?.transform) {
-      const session = context.session as unknown as { prompt?: (input: any) => Promise<unknown> }
-      if (typeof session.prompt === "function") {
-        registrations.push(
-          await context.command.transform((editor) => {
-            editor.add({
-              name: "rotate",
-              description: "hand off this session and rotate to a fresh session (optional target model)",
-              execute: async (input: any) => {
-                const args = String(input?.prompt?.text ?? "").trim()
-                await session.prompt!({
-                  ...input.prompt,
-                  sessionID: input.sessionID,
-                  text: rotateInstruction(args),
-                  delivery: input.delivery,
-                })
-              },
-            })
-          }),
-        )
-      }
+    // Server RPC for the Desktop wizard (gui/): `status` (structured context and handoff view plus the tool's
+    // text), `policy` (the two prompts of a rotation, filled once the handoff path is known) and `rotate` (the
+    // same gate and archive as the session_rotate tool, for an explicit session id).
+    if (typeof context.rpc?.register === "function") {
+      const rpcRegistration = await context.rpc.register(
+        {
+          id: RPC_ID,
+          methods: {
+            status: { input: RPC_SESSION_INPUT, output: RPC_STATUS_OUTPUT },
+            policy: { input: RPC_POLICY_INPUT, output: RPC_POLICY_OUTPUT },
+            rotate: { input: RPC_ROTATE_INPUT, output: RPC_ROTATE_OUTPUT },
+          },
+          events: {},
+        },
+        {
+          status: async (input: any) => {
+            const sessionID = rpcSessionID(input, "status")
+            const agent = await rpcAgentOf(context.session.get.bind(context.session), sessionID)
+            const status = sentinel.status(sessionID, sentinel.isExempt(agent))
+            return sessionStatus(rotateDeps, sessionID, limitNote(status, limits))
+          },
+          policy: async (input: any) => policy({ target: input?.target, handoffPath: input?.handoffPath, sessionID: input?.sessionID }),
+          rotate: async (input: any) => {
+            const sessionID = rpcSessionID(input, "rotate")
+            const result = await rotateSession(rotateDeps, { sessionID, confirm: input?.confirm, handoffPath: input?.handoffPath })
+            if (result.changed) log("rotated")
+            return result
+          },
+        },
+      )
+      registrations.push({ dispose: () => rpcRegistration?.dispose?.() })
     }
 
     log("active", { warnAt: options.warnAt, criticalAt: options.criticalAt, notify: options.notify, exempt: options.exemptAgents.length })

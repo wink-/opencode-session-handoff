@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Load this plugin in a disposable OpenCode server (fresh config/data under a temp dir, free local port).
-# Exits 0 only when the isolated server reports the plugin active with no failed record, GET /api/command lists
-# rotate, and the server ignored none of the plugin's event subscriptions. Nothing of the host's own OpenCode is touched.
+# Exits 0 only when the isolated server reports the plugin active with no failed record, the wizard RPC answers
+# POST /api/rpc/opencode.session-handoff/policy, GET /api/command lists no server `rotate` (a server command would
+# shadow the Desktop wizard's `/rotate`), and the server ignored none of the plugin's event subscriptions.
+# Nothing of the host's own OpenCode is touched.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 command -v python3 >/dev/null 2>&1 || { echo "FAIL: python3 is not on PATH" >&2; exit 1; }
@@ -67,19 +69,35 @@ try:
         if not active or failed:
             print("FAIL: opencode.session-handoff is not cleanly active in the isolated server (records: " + json.dumps([row.get("state") for row in rows]) + ")\n" + interesting[-3000:], file=sys.stderr)
             sys.exit(1)
-        # /rotate listed proves ctx.command.transform and ctx.session.prompt exist on this server.
-        names = []
+        # The wizard's RPC: the Desktop half calls these three methods through Server.RpcAsync. A server without
+        # ctx.rpc.register leaves them unanswered, and the wizard cannot run.
+        rpc = None
+        rpc_error = None
         for _ in range(10):
             try:
-                req = urllib.request.Request(f"http://127.0.0.1:{port}/api/command?location[directory]={loc}", headers={"Authorization": auth})
+                req = urllib.request.Request(f"http://127.0.0.1:{port}/api/rpc/opencode.session-handoff/policy?location[directory]={loc}", data=json.dumps({"input": {}}).encode(), method="POST", headers={"Authorization": auth, "Content-Type": "application/json"})
                 with urllib.request.urlopen(req, timeout=5) as r:
-                    names = [row.get("name") for row in json.loads(r.read()).get("data", [])]
-                if "rotate" in names: break
-            except Exception:
-                pass
-            time.sleep(0.4)
-        if "rotate" not in names:
-            print("FAIL: GET /api/command does not list rotate (names: " + json.dumps(names) + ")", file=sys.stderr)
+                    rpc = json.loads(r.read()).get("output")
+                break
+            except urllib.error.HTTPError as error:
+                rpc_error = "HTTP " + str(error.code) + ": " + error.read().decode("utf-8", "replace")[:300]
+                break
+            except Exception as error:
+                rpc_error = str(error)
+                time.sleep(0.4)
+        if not isinstance(rpc, dict) or "handoffPrompt" not in rpc or "replacementPrompt" not in rpc:
+            print("FAIL: POST /api/rpc/opencode.session-handoff/policy did not answer the policy (" + json.dumps({"error": rpc_error, "output": rpc}) + ")", file=sys.stderr)
+            sys.exit(1)
+        # A server command named `rotate` would win over the Desktop plugin's local `/rotate` in the composer.
+        names = []
+        try:
+            req = urllib.request.Request(f"http://127.0.0.1:{port}/api/command?location[directory]={loc}", headers={"Authorization": auth})
+            with urllib.request.urlopen(req, timeout=5) as r:
+                names = [row.get("name") for row in json.loads(r.read()).get("data", [])]
+        except Exception:
+            pass
+        if "rotate" in names:
+            print("FAIL: GET /api/command lists a server rotate command, which shadows the Desktop wizard (names: " + json.dumps(names) + ")", file=sys.stderr)
             sys.exit(1)
         # The server ignores an event type it does not know with a single log line: a renamed event would
         # silently disable a reset.
@@ -87,7 +105,7 @@ try:
         if ignored:
             print("FAIL: the server ignored event types this plugin subscribes to:\n" + "\n".join(ignored[-3:]), file=sys.stderr)
             sys.exit(1)
-        print("PASS: isolated OpenCode server lists opencode.session-handoff active, /rotate listed, no ignored event subscriptions")
+        print("PASS: isolated OpenCode server lists opencode.session-handoff active, wizard RPC answers, no server /rotate command, no ignored event subscriptions")
         sys.exit(0)
     finally:
         proc.terminate()

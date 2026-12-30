@@ -20,6 +20,7 @@ async function load(rawOptions?: Record<string, unknown>, opts: { limits?: numbe
   const entries = new Map<string, string>()
   const updates: any[] = []
   const commands: Record<string, any> = {}
+  const rpc: { definition: any; handlers: Record<string, (input: any) => any>; disposed?: boolean } = { definition: null, handlers: {} }
   const prompts: any[] = []
   const archivedAt = new Map<string, number>()
   const sessionInfo: Record<string, any> = {
@@ -42,6 +43,7 @@ async function load(rawOptions?: Record<string, unknown>, opts: { limits?: numbe
       async prompt(input: any) { prompts.push(input); return { id: "msg_prompt" } },
     },
     command: { async transform(cb: any) { cb({ add(definition: any) { commands[definition.name] = definition } }); return { dispose() {} } } },
+    rpc: { async register(definition: any, handlers: Record<string, (input: any) => any>) { rpc.definition = definition; rpc.handlers = handlers; return { dispose() { rpc.disposed = true } } } },
     tool: { async transform(cb: any) { cb({ add(tool: any) { tools[tool.name] = tool } }); return { dispose() {} } } },
     experimental: { automation: { async list() { return opts.automations ?? [] } } },
     event: { async *subscribe({ types, signal }: any) { subscribed = types; while (!signal.aborted) { while (events.length) yield events.shift()!; await new Promise((resolve) => setTimeout(resolve, 1)) } } },
@@ -51,36 +53,117 @@ async function load(rawOptions?: Record<string, unknown>, opts: { limits?: numbe
   const emit = async (type: string, data: Record<string, unknown>) => { events.push({ type, data }); await new Promise((resolve) => setTimeout(resolve, 15)) }
   const run = (name: string, input: any, sessionID = "ses_test_123456", agent = opts.agent ?? "build") =>
     tools[name].execute(input, { sessionID, agent, messageID: "msg_x", id: "call_x", signal: new AbortController().signal })
-  return { hooks, tools, lines, entries, updates, commands, prompts, sessionInfo, run, cleanup, dir, emit, subscribed: () => subscribed }
+  const rpcCall = (method: string, input: any) => rpc.handlers[method](input)
+  return { hooks, tools, lines, entries, updates, commands, prompts, sessionInfo, run, cleanup, dir, emit, rpc, rpcCall, subscribed: () => subscribed }
 }
 
 describe("plugin wiring", () => {
-  test("defines plugin, registers context hook and three tools, logs active", async () => {
+  test("defines plugin, registers context hook, three tools and the wizard RPC, no server command, logs active", async () => {
     const f = await load()
     expect(plugin.id).toBe("opencode.session-handoff")
     expect(typeof f.hooks.context).toBe("function")
     expect(Object.keys(f.tools).sort()).toEqual(["session_handoff_status", "session_handoff_write", "session_rotate"])
+    // A server command named `rotate` would shadow the Desktop wizard's `/rotate` (server commands win in the composer).
+    expect(Object.keys(f.commands)).toEqual([])
+    expect(f.rpc.definition.id).toBe("opencode.session-handoff")
+    expect(Object.keys(f.rpc.definition.methods).sort()).toEqual(["policy", "rotate", "status"])
+    expect(f.rpc.definition.methods.rotate.input.required).toEqual(["sessionID", "confirm"])
+    expect(Object.keys(f.rpc.handlers).sort()).toEqual(["policy", "rotate", "status"])
     expect(f.lines[0]).toContain("active")
     expect(f.lines[1]).toBeUndefined()
+    await f.cleanup()
+    expect(f.rpc.disposed).toBe(true)
   })
-  test("registers the /rotate slash command and sends the rotation policy instruction", async () => {
+  test("policy RPC hands out the handoff prompt and a filled replacement prompt", async () => {
     const f = await load()
-    expect(Object.keys(f.commands)).toEqual(["rotate"])
-    expect(f.commands.rotate.description).toContain("rotate")
-    await f.commands.rotate.execute({ sessionID: "ses_test_123456", prompt: { text: "opencode-go/glm-5.4", parts: [] }, delivery: "queue" })
-    expect(f.prompts.length).toBe(1)
-    expect(f.prompts[0].sessionID).toBe("ses_test_123456")
-    expect(f.prompts[0].delivery).toBe("queue")
-    expect(f.prompts[0].text).toContain("/rotate opencode-go/glm-5.4")
-    expect(f.prompts[0].text).toContain("session_handoff_write")
-    expect(f.prompts[0].text).toContain("Create a fresh replacement session")
-    expect(f.prompts[0].text).toContain("PATCH /api/experimental/automation/{id}")
-    expect(f.prompts[0].text).toContain("session IDs quoted inside automation prompts")
-    await f.commands.rotate.execute({ sessionID: "ses_test_123456", prompt: { text: "" }, delivery: "queue" })
-    expect(f.prompts[1].text).toContain("the same agent and model")
-    // The shape the server hands a command's execute on 2.7.0: prompt without parts, delivery defaults to steer.
-    await f.commands.rotate.execute({ sessionID: "ses_test_123456", prompt: { text: "" }, delivery: "steer" })
-    expect(f.prompts[2]).toEqual({ sessionID: "ses_test_123456", text: f.prompts[1].text, delivery: "steer" })
+    const bare = await f.rpcCall("policy", {})
+    expect(bare.handoffPrompt).toContain("session_handoff_status")
+    expect(bare.handoffPrompt).toContain("session_handoff_write")
+    expect(bare.handoffPrompt).toContain("Never include secrets")
+    expect(bare.handoffPrompt).toContain("Reply with the handoff file path only")
+    expect(bare.handoffPrompt).not.toContain("session_rotate")
+    expect(bare.handoffPrompt).toContain("Do not create sessions, change automations or archive anything")
+    expect(bare.replacementPrompt).toContain("{{handoffPath}}")
+    expect(bare.replacementPrompt).toContain("{{oldAlias}}")
+    expect(bare.replyPrefix).toBe("Ready: ")
+    const targeted = await f.rpcCall("policy", { target: "prov/chat" })
+    expect(targeted.handoffPrompt).toContain("(prov/chat)")
+    expect(targeted.replacementPrompt).toBe(bare.replacementPrompt)
+    const filled = await f.rpcCall("policy", { target: "prov/chat", handoffPath: "/h/2026-01-01-handoff.md", sessionID: "ses_test_123456" })
+    expect(filled.replacementPrompt).not.toContain("{{")
+    expect(filled.replacementPrompt).toContain("Read the handoff at /h/2026-01-01-handoff.md first")
+    expect(filled.replacementPrompt).toContain("Ready: /h/2026-01-01-handoff.md")
+    expect(filled.replacementPrompt).toContain("replacement for session s-996821")
+    expect(filled.replacementPrompt).not.toContain("ses_test_123456")
+    expect(filled.replacementPrompt).toContain("Verify the repository and operations state")
+    expect(filled.replacementPrompt).toContain("next_steps")
+  })
+  test("status RPC returns the structured view with the tool's text", async () => {
+    const f = await load({}, { limits: null })
+    await expect(f.rpcCall("status", {})).rejects.toThrow(/requires sessionID/)
+    const empty = await f.rpcCall("status", { sessionID: "ses_test_123456" })
+    expect(empty.sessionID).toBe("ses_test_123456")
+    expect(empty.title).toBeNull()
+    expect(empty.model).toBe("p/m")
+    expect(empty.directory).toBe("/work")
+    expect(empty.handoff).toBeNull()
+    expect(empty.text).toContain("handoff=none")
+    expect(empty.ratio).toBeNull()
+    expect(empty.level).toBe("ok")
+    expect(empty.recommendation).toBe("none")
+    expect(empty.text).toContain("limit=unknown")
+    expect(empty.text).toContain("recommendation=none")
+    await f.run("session_handoff_write", { goal: "g", state: "s", next_steps: "n" })
+    const status = await f.rpcCall("status", { sessionID: "ses_test_123456" })
+    expect(status.handoff.path).toMatch(/-handoff\.md$/)
+    expect(status.handoff.exists).toBe(true)
+    expect(status.handoff.usable).toBe(true)
+    expect(status.handoff.problem).toBeNull()
+    expect(status.handoff.size).toBeGreaterThan(0)
+    expect(status.handoff.ageMs).toBeGreaterThanOrEqual(0)
+    expect(status.handoff.sessionID).toBe("ses_test_123456")
+    expect(status.text).toContain("usable for rotation")
+    const stale = await load({ maxHandoffAgeMs: 1 })
+    await stale.run("session_handoff_write", { goal: "g", state: "s", next_steps: "n" })
+    const file = stale.dir
+    const { utimesSync } = await import("node:fs")
+    const path = (await stale.rpcCall("status", { sessionID: "ses_test_123456" })).handoff.path
+    const past = new Date(Date.now() - 1000)
+    utimesSync(path, past, past)
+    const view = await stale.rpcCall("status", { sessionID: "ses_test_123456" })
+    expect(view.handoff.usable).toBe(false)
+    expect(view.handoff.problem).toBe("stale")
+    expect(view.text).toContain("unusable: stale")
+    expect(file).toBe(stale.dir)
+  })
+  test("rotate RPC runs the same gate and archive as the tool for an explicit session id", async () => {
+    const f = await load({}, { automations: [{ id: "aut_1", name: "nightly", directory: "/work", action: { type: "prompt", prompt: "ping ses_test_123456", to: { session: "ses_test_123456" } } }, { id: "aut_other", action: { to: { session: "ses_other" } } }] })
+    expect((await f.rpcCall("rotate", { sessionID: "ses_test_123456" })).content).toContain("confirm:true is required")
+    expect((await f.rpcCall("rotate", { sessionID: "ses_test_123456", confirm: false })).content).toContain("confirm:true is required")
+    expect((await f.rpcCall("rotate", { sessionID: "ses_test_123456", confirm: true })).content).toContain("write a handoff")
+    await f.run("session_handoff_write", { goal: "g", state: "s", next_steps: "n" })
+    const path = (await f.rpcCall("status", { sessionID: "ses_test_123456" })).handoff.path
+    const refused = await f.rpcCall("rotate", { sessionID: "ses_test_123456", confirm: true, handoffPath: "/etc/passwd" })
+    expect(refused.ok).toBe(false)
+    expect(refused.archived).toBe(false)
+    expect(refused.content).toContain("must be inside the configured outDir")
+    expect(f.updates.length).toBe(0)
+    const done = await f.rpcCall("rotate", { sessionID: "ses_test_123456", confirm: true, handoffPath: path })
+    expect(done.ok).toBe(true)
+    expect(done.archived).toBe(true)
+    expect(done.changed).toBe(true)
+    expect(done.handoffPath).toBe(path)
+    expect(done.automationIDs).toEqual(["aut_1 (nightly) [/work]"])
+    expect(done.content).toContain("Archived session")
+    expect(done.content).not.toContain("ses_test_123456")
+    expect(f.updates).toEqual([{ sessionID: "ses_test_123456", archived: true }])
+    // The tool and the RPC share one state: a second call through either is idempotent.
+    const again = await f.rpcCall("rotate", { sessionID: "ses_test_123456", confirm: true })
+    expect(again.content).toContain("already archived")
+    expect(again.changed).toBe(false)
+    expect((await f.run("session_rotate", { confirm: true })).content).toContain("already archived")
+    expect(f.updates).toEqual([{ sessionID: "ses_test_123456", archived: true }])
+    expect(f.lines.filter((line) => line === "rotated").length).toBe(1)
   })
   test("invalid options fail plugin setup", async () => {
     await expect(load({ warnAt: 2 })).rejects.toThrow(/warnAt/)
