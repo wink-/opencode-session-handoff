@@ -118,13 +118,15 @@ export interface AutomationClient {
 
 /** The file system and path functions, injectable for tests. */
 export interface HandoffFs {
-  mkdir(path: string, options: { recursive: true }): Promise<unknown>
+  mkdir(path: string, options: { recursive: true; mode?: number }): Promise<unknown>
   writeFile(path: string, data: string, options?: { mode?: number }): Promise<unknown>
   rename(oldPath: string, newPath: string): Promise<unknown>
   /** Removes the temporary file when the rename fails; optional, so older call sites keep working. */
   unlink?(path: string): Promise<unknown>
   readFile(path: string): Promise<string>
-  stat(path: string): Promise<{ isFile(): boolean }>
+  stat(path: string): Promise<{ isFile(): boolean; size?: number; mtimeMs?: number }>
+  /** Lists `outDir`; optional, so a handoff written before a restart is only rediscovered when it is there. */
+  readdir?(path: string): Promise<string[]>
 }
 export interface HandoffPath {
   join(...parts: string[]): string

@@ -6,9 +6,9 @@ import * as path from "node:path"
 import * as fs from "node:fs/promises"
 import { validateOptions, OptionError, normalizeOutDir, DEFAULT_OUT_DIR } from "./src/options.ts"
 import { estimateContext, jsonChars, LimitCache, limitFor, modelKey, parseModelList } from "./src/estimate.ts"
-import { describeRedaction, redact } from "./src/redact.ts"
+import { describeRedaction, looksLikeSecret, redact } from "./src/redact.ts"
 import { Sentinel, warningText, observedPromptTokens, sessionAlias, RESET_MARGIN, INSTRUCTION_KEY } from "./src/sentinel.ts"
-import { handoffFileName, normalizeHandoff, renderHandoff, writeHandoff } from "./src/handoff.ts"
+import { findLatestHandoff, handoffFileName, handoffProblem, inspectHandoff, normalizeHandoff, renderHandoff, writeHandoff } from "./src/handoff.ts"
 
 const ENV = { path: { resolve: path.resolve }, home: "/home/tester" }
 const D = { path, now: () => new Date("2026-12-26T15:00:00Z") }
@@ -24,6 +24,7 @@ describe("options", () => {
     expect(o.charsPerToken).toBe(4)
     expect(o.notify).toBe(true)
     expect(o.maxFieldChars).toBe(4000)
+    expect(o.maxHandoffAgeMs).toBe(86_400_000)
     expect(o.outDir).toBe("/home/tester/.local/state/opencode/handoffs")
     expect(normalizeOutDir("~/handoffs", path, "/home/tester")).toBe("/home/tester/handoffs")
     expect(normalizeOutDir("/tmp/h", path, "/home/tester")).toBe("/tmp/h")
@@ -40,6 +41,8 @@ describe("options", () => {
     expect(() => validateOptions({ limitCacheMs: -5 }, ENV)).toThrow(/limitCacheMs/)
     expect(() => validateOptions({ outDir: "relative/dir" }, ENV)).toThrow(/outDir must be absolute/)
     expect(() => validateOptions({ log: "no" }, ENV)).toThrow(/log must be a function/)
+    expect(() => validateOptions({ maxHandoffAgeMs: -1 }, ENV)).toThrow(/maxHandoffAgeMs/)
+    expect(() => validateOptions({ maxHandoffAgeMs: 1.5 }, ENV)).toThrow(/maxHandoffAgeMs/)
     expect(() => validateOptions([], ENV)).toThrow(/must be an object/)
   })
   test("custom values are preserved and exemptAgents deduped", () => {
@@ -217,6 +220,60 @@ describe("redaction", () => {
     expect(secrets).toHaveLength(28)
   })
 
+  test("webhook addresses, curl user:password pairs, signed query parameters and more labels are redacted", () => {
+    // Every value below is invented for this test. The webhook address is assembled at runtime so secret
+    // scanning on a public repository does not flag the fixture itself.
+    const slackWebhook = ["https://hooks.slack.com/services/", "T0A1B2C3D/", "B0A1B2C3D/", "abcdef0123456789abcdef01"].join("")
+    const secrets: [string, string][] = [
+      ["curl -u admin:hunter2secret https://example.com/v2", "hunter2secret"],
+      ["curl --user 'admin:hunter2secret' https://example.com", "hunter2secret"],
+      [`POST ${slackWebhook}`, "abcdef0123456789abcdef01"],
+      ["webhook https://discord.com/api/webhooks/123456789012345678/AbCdEf0123456789_-abcdefghij", "AbCdEf0123456789"],
+      ["https://example.com/sas?sv=2024-01-01&X-Amz-Signature=abcdef0123456789abcdef0123456789", "abcdef0123456789abcdef0123456789"],
+      ["https://accounts.google.com/o/oauth2/auth?client_id=1&client_secret=GOCSPX-abcDEF123-ghi", "GOCSPX"],
+      ["STRIPE_SIGNING_KEY=whsec_abcdefghijklmnopqrstuvwxyz0123456789", "whsec_"],
+      ["ssh_key: -----BEGIN OPENSSH PRIVATE KEY-----", "BEGIN"],
+      ["LICENSE_KEY=ABCD-EFGH-IJKL-MNOP", "ABCD-EFGH"],
+    ]
+    for (const [text, value] of secrets) {
+      const r = redact(text)
+      expect(r.total).toBeGreaterThan(0)
+      expect(r.text).not.toContain(value)
+    }
+    expect(redact(`POST ${slackWebhook}`).counts["webhook-url"]).toBe(1)
+    expect(redact("curl -u admin:hunter2secret https://example.com/v2").counts["basic-auth-flag"]).toBe(1)
+    const prose = [
+      "Run curl -u with the service account from the vault.",
+      "The webhook is https://example.com/hooks/receiver for tests.",
+      "Use ssh keys, not passwords, for the fleet.",
+      "The signing key rotation is quarterly.",
+      "Encrypt the volume, then attach it.",
+      "See https://example.com/docs?api_key=name for the parameter list.",
+      "Sorted with sort -u on the name column: it worked.",
+      "Upgrade with -u on the package: npm i -g bun.",
+      "The license key dialog is confusing.",
+    ]
+    for (const sentence of prose) expect(redact(sentence).text).toBe(sentence)
+  })
+  test("redaction is idempotent: nothing a rule matches survives a first pass", () => {
+    const vectors = [
+      "token gho_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+      "Authorization: Bearer abcdefghijklmnopqrstuvwx",
+      "password=hunter2secret",
+      "https://user:pass@example.com/path?sig=abc%2FDEF%3D",
+      "curl -u admin:hunter2secret https://example.com",
+      "STRIPE_SIGNING_KEY=whsec_abcdefghijklmnopqrstuvwxyz0123456789",
+      "- password: correct horse battery staple",
+      "Cookie: session=abcDEF123ghi456jkl789mno",
+    ]
+    for (const text of vectors) {
+      const once = redact(text)
+      expect(once.total).toBeGreaterThan(0)
+      expect(looksLikeSecret(once.text)).toBe(false)
+      expect(redact(once.text)).toEqual({ text: once.text, counts: {}, total: 0 })
+    }
+  })
+
   test("private key blocks are removed without leaving the body", () => {
     const key = "-----BEGIN PRIVATE KEY-----\nSECRETKEYDATASHOULDNOTSURVIVE\n-----END PRIVATE KEY-----"
     const r = redact(`before\n${key}\nafter`)
@@ -281,6 +338,132 @@ describe("sentinel context levels", () => {
     expect(alias.startsWith("s-")).toBe(true)
     expect(alias).not.toContain("ses_")
     expect(INSTRUCTION_KEY).toContain("session-handoff")
+  })
+})
+
+describe("estimate calibration and compaction", () => {
+  const options = () => validateOptions({ outDir: "/tmp/unused" })
+  const model = { providerID: "p", id: "m" }
+  test("provider prompt counts calibrate the estimate and floor it; the source says which won", async () => {
+    const s = new Sentinel(options(), async () => 1000)
+    await s.observe({ sessionID: "ses_1", agent: "build", model, tokens: 600, now: 1 })
+    expect(s.status("ses_1").source).toBe("payload")
+    // The provider counted 750 for a request the payload estimate put at 600: the estimate runs 25% low.
+    s.noteStep("ses_1", { input: 750, cache: { read: 0, write: 0 } })
+    let o = await s.observe({ sessionID: "ses_1", agent: "build", model, tokens: 600, now: 2 })
+    expect(o.ratio).toBeCloseTo(0.75)
+    expect(o.actions[0]).toMatchObject({ type: "notify", level: "warn" })
+    expect(s.status("ses_1")).toMatchObject({ calibration: 1.25, source: "provider", observedInput: 750, steps: 1 })
+    // A larger request: the scaled estimate (700 x 1.25) is now above the provider's last count.
+    o = await s.observe({ sessionID: "ses_1", agent: "build", model, tokens: 700, now: 3 })
+    expect(o.ratio).toBeCloseTo(0.875)
+    expect(s.status("ses_1")).toMatchObject({ source: "calibrated", estimate: 700, tokens: 875 })
+    // Compaction: the payload drops to under 60% of the previous request, so the old count is dropped.
+    o = await s.observe({ sessionID: "ses_1", agent: "build", model, tokens: 200, now: 4 })
+    expect(o.actions).toEqual([{ type: "clear", reason: "context-shrank" }])
+    expect(s.status("ses_1")).toMatchObject({ observedInput: null, source: "calibrated" })
+    expect(s.status("ses_1").ratio).toBeCloseTo(0.25)
+  })
+  test("a compacted event drops the provider count; a model change drops count and calibration", async () => {
+    const s = new Sentinel(options(), async () => 1000)
+    await s.observe({ sessionID: "ses_1", agent: "build", model, tokens: 900, now: 1 })
+    // No cache counts reported: still a prompt size.
+    s.noteStep("ses_1", { input: 950 })
+    expect(s.status("ses_1").observedInput).toBe(950)
+    expect(observedPromptTokens({ input: 950 })).toBe(950)
+    expect(observedPromptTokens({ input: NaN, cache: { read: 1, write: 1 } })).toBeNull()
+    expect(observedPromptTokens({ output: 5 })).toBeNull()
+    s.noteCompacted("ses_1")
+    expect(s.status("ses_1").observedInput).toBeNull()
+    expect(s.status("ses_1").calibration).toBeCloseTo(950 / 900)
+    s.noteStep("ses_1", { input: 950 })
+    const o = await s.observe({ sessionID: "ses_1", agent: "build", model: { providerID: "p", id: "m2" }, tokens: 900, now: 2 })
+    expect(o.actions.map((a) => a.type)).toEqual(["clear", "notify"])
+    expect(s.status("ses_1")).toMatchObject({ model: "p/m2", observedInput: null, calibration: null, source: "payload", tokens: 900 })
+  })
+  test("calibration is smoothed between steps and held within range; requests since a handoff are counted", async () => {
+    const s = new Sentinel(options(), async () => 1000)
+    await s.observe({ sessionID: "ses_1", agent: "build", model, tokens: 100, now: 1 })
+    s.noteStep("ses_1", { input: 1000 })
+    expect(s.status("ses_1").calibration).toBe(5)
+    s.noteStep("ses_1", { input: 100 })
+    expect(s.status("ses_1").calibration).toBe(3)
+    expect(s.status("ses_1").steps).toBe(2)
+    expect(s.status("ses_1").stepsSinceHandoff).toBeNull()
+    s.recordHandoff("ses_1", "/tmp/h.md", 5)
+    expect(s.status("ses_1")).toMatchObject({ stepsSinceHandoff: 0, handoffWrittenAt: 5 })
+    await s.observe({ sessionID: "ses_1", agent: "build", model, tokens: 100, now: 6 })
+    await s.observe({ sessionID: "ses_1", agent: "build", model, tokens: 100, now: 7 })
+    expect(s.status("ses_1").stepsSinceHandoff).toBe(2)
+    expect(s.status("ses_1").lastSeenAt).toBe(7)
+  })
+  test("a very large, fragmented request is measured once as a whole", () => {
+    const fragments = Array.from({ length: 4000 }, (_, index) => ({ role: index % 2 ? "user" : "assistant", content: [{ type: "text", text: "x".repeat(250) }] }))
+    const tools = Object.fromEntries(Array.from({ length: 80 }, (_, index) => [`tool_${index}`, { description: "y".repeat(300), parameters: { type: "object" } }]))
+    const e = estimateContext({ system: [{ type: "text", text: "z".repeat(50_000) }], messages: fragments, tools }, 4)
+    expect(e.messageChars).toBe(jsonChars(fragments))
+    expect(e.toolChars).toBe(jsonChars(tools))
+    expect(e.tokens).toBe(Math.ceil(e.chars / 4))
+    expect(e.chars).toBeGreaterThan(1_000_000)
+    // One unserializable element does not blank the list: the others still count.
+    expect(estimateContext({ system: undefined, messages: [undefined, { a: 1n }, { b: "x".repeat(40) }] }, 4).messageChars).toBeGreaterThan(40)
+  })
+})
+
+describe("handoff files on disk", () => {
+  const write = (dir: string, sessionID: string, now: Date, deps: Partial<typeof fs> = {}) =>
+    writeHandoff({ raw: { goal: "g", state: "s", next_steps: "n" }, meta: { sessionID }, options: validateOptions({ outDir: dir }, ENV), deps: { fs: { ...fs, ...deps } as any, path: path as any, now: () => now } })
+  test("inspect reports size, age, emptiness and the owning session", async () => {
+    const dir = tempDir()
+    const r = await write(dir, "ses_disk_123456", new Date("2026-12-26T15:00:00Z"))
+    expect(r.ok).toBe(true)
+    if (!r.ok) return
+    const deps = { fs: fs as any, path: path as any, now: () => new Date() }
+    const info = await inspectHandoff(deps, r.path)
+    expect(info).toMatchObject({ exists: true, isFile: true, empty: false, sessionID: "ses_disk_123456" })
+    expect(info.size).toBeGreaterThan(100)
+    expect(typeof info.modifiedAt).toBe("number")
+    expect(await inspectHandoff(deps, join(dir, "nope.md"))).toEqual({ exists: false, isFile: false, size: null, modifiedAt: null, empty: false, sessionID: null })
+    expect(await inspectHandoff(deps, dir)).toMatchObject({ exists: true, isFile: false })
+    const now = info.modifiedAt! + 1000
+    expect(handoffProblem(info, now, 86_400_000)).toBeNull()
+    expect(handoffProblem(info, now, 500)).toBe("stale")
+    expect(handoffProblem(info, now, 0)).toBeNull()
+    expect(handoffProblem({ ...info, empty: true }, now, 86_400_000)).toBe("empty")
+    expect(handoffProblem({ ...info, exists: false }, now, 86_400_000)).toBe("missing")
+    expect(handoffProblem({ ...info, isFile: false }, now, 86_400_000)).toBe("missing")
+  })
+  test("the newest handoff naming the session is found; another session's file with the same alias is skipped", async () => {
+    const dir = tempDir()
+    const deps = { fs: fs as any, path: path as any, now: () => new Date() }
+    const o = validateOptions({ outDir: dir }, ENV)
+    const older = await write(dir, "ses_find_123456", new Date("2026-12-26T15:00:00Z"))
+    const newer = await write(dir, "ses_find_123456", new Date("2026-12-26T15:30:00Z"))
+    expect((await findLatestHandoff(deps, o, "ses_find_123456"))?.path).toBe(newer.ok ? newer.path : "")
+    expect(await findLatestHandoff(deps, o, "ses_nobody_000000")).toBeNull()
+    // Same alias in the name, but the header names another session: an alias collision must not pass.
+    const foreign = join(dir, handoffFileName(new Date("2026-12-26T16:00:00Z"), "ses_find_123456"))
+    await fs.writeFile(foreign, renderHandoff({ sessionID: "ses_other_999999" }, { goal: ["g"], state: ["s"], decisions: [], evidence: [], open_questions: [], next_steps: ["n"] }, new Date()))
+    expect((await findLatestHandoff(deps, o, "ses_find_123456"))?.path).toBe(newer.ok ? newer.path : "")
+    expect(await findLatestHandoff({ ...deps, fs: {} as any }, o, "ses_find_123456")).toBeNull()
+    expect(await findLatestHandoff(deps, { outDir: join(dir, "missing") }, "ses_find_123456")).toBeNull()
+  })
+  test("a new outDir is private, same-millisecond writes get distinct names, and an unreadable file is not kept", async () => {
+    const base = tempDir()
+    const dir = join(base, "handoffs")
+    const same = new Date("2026-12-26T15:00:00.000Z")
+    const one = await write(dir, "ses_same_123456", same)
+    const two = await write(dir, "ses_same_123456", same)
+    expect(one.ok && two.ok).toBe(true)
+    if (one.ok && two.ok) {
+      expect(one.path).not.toBe(two.path)
+      expect(two.fileName.startsWith("2026-12-26-150000001Z-")).toBe(true)
+      expect((await fs.stat(dir)).mode & 0o777).toBe(0o700)
+      expect((await fs.readdir(dir)).filter((name) => name.includes(".tmp-"))).toEqual([])
+    }
+    const unreadable = await write(dir, "ses_same_123456", same, { readFile: async () => "" })
+    expect(unreadable).toEqual({ ok: false, error: "the handoff file did not read back after writing; nothing was kept" })
+    expect((await fs.readdir(dir)).sort()).toHaveLength(2)
   })
 })
 

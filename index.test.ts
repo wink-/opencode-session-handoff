@@ -1,6 +1,6 @@
 // Plugin wiring with a mock @opencode/plugin and mock context: no server, credentials or network.
 import { afterEach, describe, expect, mock, test } from "bun:test"
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { mkdtempSync, readFileSync, rmSync, writeFileSync, utimesSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
@@ -9,7 +9,8 @@ mock.module("@opencode/plugin", () => ({ Plugin: { define(definition: any) { def
 const plugin = (await import("./index.ts")).default as any
 
 const dirs: string[] = []
-afterEach(() => { while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true }) })
+const cleanups: Array<() => Promise<void>> = []
+afterEach(async () => { while (cleanups.length) await cleanups.pop()!(); while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true }) })
 const tempDir = () => { const d = mkdtempSync(join(tmpdir(), "session-handoff-idx-")); dirs.push(d); return d }
 
 async function load(rawOptions?: Record<string, unknown>, opts: { limits?: number | null; automations?: any[]; agent?: string; hideArchived?: boolean } = {}) {
@@ -23,6 +24,8 @@ async function load(rawOptions?: Record<string, unknown>, opts: { limits?: numbe
     ses_test_123456: { id: "ses_test_123456", agent: "build", model: { providerID: "p", id: "m" }, location: { directory: "/work" }, time: { created: 1 } },
   }
   const dir = typeof rawOptions?.outDir === "string" ? rawOptions.outDir : tempDir()
+  // The server's event stream, fed by `emit` and read by the plugin's subscriber.
+  const events: Array<{ type: string; data?: Record<string, unknown> }> = []
   const options = { outDir: dir, log: (line: string) => lines.push(line), ...rawOptions }
   const ctx: any = {
     options,
@@ -36,11 +39,14 @@ async function load(rawOptions?: Record<string, unknown>, opts: { limits?: numbe
     },
     tool: { async transform(cb: any) { cb({ add(tool: any) { tools[tool.name] = tool } }); return { dispose() {} } } },
     experimental: { automation: { async list() { return opts.automations ?? [] } } },
+    event: { async *subscribe({ signal }: any) { while (!signal.aborted) { while (events.length) yield events.shift()!; await new Promise((resolve) => setTimeout(resolve, 1)) } } },
   }
   const cleanup = await plugin.setup(ctx)
+  cleanups.push(cleanup)
+  const emit = async (type: string, data: Record<string, unknown>) => { events.push({ type, data }); await new Promise((resolve) => setTimeout(resolve, 15)) }
   const run = (name: string, input: any, sessionID = "ses_test_123456", agent = opts.agent ?? "build") =>
     tools[name].execute(input, { sessionID, agent, messageID: "msg_x", id: "call_x", signal: new AbortController().signal })
-  return { hooks, tools, lines, entries, updates, sessionInfo, run, cleanup, dir }
+  return { hooks, tools, lines, entries, updates, sessionInfo, run, cleanup, dir, emit }
 }
 
 describe("plugin wiring", () => {
@@ -50,7 +56,7 @@ describe("plugin wiring", () => {
     expect(typeof f.hooks.context).toBe("function")
     expect(Object.keys(f.tools).sort()).toEqual(["session_handoff_status", "session_handoff_write", "session_rotate"])
     expect(f.lines[0]).toContain("active")
-    await f.cleanup()
+    expect(f.lines[1]).toBeUndefined()
   })
   test("invalid options fail plugin setup", async () => {
     await expect(load({ warnAt: 2 })).rejects.toThrow(/warnAt/)
@@ -141,6 +147,98 @@ describe("plugin wiring", () => {
     expect(done.content).toContain("aut_1")
     expect(done.content).not.toContain("ses_test_123456")
     expect(f.updates).toEqual([{ sessionID: "ses_test_123456", archived: true }])
+  })
+  test("step-ended and compacted events feed the sentinel; status explains the estimate", async () => {
+    const f = await load()
+    const request = (tokens: number) => f.hooks.context({ sessionID: "ses_test_123456", agent: "build", model: { providerID: "p", id: "m" }, system: [{ type: "text", text: "x".repeat(4 * tokens) }], messages: [], tools: {} })
+    await request(700)
+    const early = await f.run("session_handoff_status", {})
+    expect(early.content).toContain("source=payload estimate only")
+    expect(early.content).toContain("calibration=none yet")
+    expect(early.content).toContain("handoff=none")
+    // The provider counted the 700-token request as 800: the next request is scaled accordingly and floored.
+    await f.emit("session.step.ended", { sessionID: "ses_test_123456", part: { tokens: { input: 800 } } })
+    await request(700)
+    const fed = await f.run("session_handoff_status", {})
+    expect(fed.content).toContain("level=warn")
+    expect(fed.content).toContain("observedInput=800")
+    // 800 provider tokens over the 708-token estimate of the wrapped system text.
+    expect(fed.content).toContain("calibration=x1.13")
+    expect(fed.content).toContain("source=the provider's last prompt count")
+    expect(fed.content).toContain("steps=1")
+    // Compaction: the event drops the stale count and the smaller request clears the warning.
+    await f.emit("session.compacted", { sessionID: "ses_test_123456" })
+    await request(300)
+    expect(f.entries.has("session-handoff.sentinel")).toBe(false)
+    const after = await f.run("session_handoff_status", {})
+    expect(after.content).toContain("observedInput=unknown")
+    expect(after.content).toContain("level=ok")
+    // Another session's step, and an event without counts, change nothing.
+    await f.emit("session.step.ended", { sessionID: "ses_other", tokens: { input: 999999 } })
+    await f.emit("session.step.ended", { sessionID: "ses_test_123456" })
+    expect((await f.run("session_handoff_status", {})).content).toBe(after.content)
+  })
+  test("status explains an unknown limit and an unusable handoff", async () => {
+    const f = await load({}, { limits: null })
+    await f.run("session_handoff_write", { goal: "g", state: "s", next_steps: "n" })
+    const path = (await f.run("session_handoff_status", {})).content.match(/handoff=(\S+)/)![1]
+    const good = await f.run("session_handoff_status", {})
+    expect(good.content).toMatch(/handoff=\S+ \(\d+ bytes, written \d+s ago, usable for rotation\)/)
+    expect(good.content).toContain("stepsSinceHandoff=0")
+    await f.hooks.context({ sessionID: "ses_test_123456", agent: "build", model: { providerID: "p", id: "m" }, system: [{ type: "text", text: "x".repeat(400) }], messages: [], tools: {} })
+    const unknown = await f.run("session_handoff_status", {})
+    expect(unknown.content).toContain("limit=unknown (the model is not in the model list, so no ratio can be computed)")
+    expect(unknown.content).toContain("recommendation=unknown-limit")
+    expect(unknown.content).toContain("stepsSinceHandoff=1")
+    rmSync(path)
+    expect((await f.run("session_handoff_status", {})).content).toContain("handoff=" + path + " (missing)")
+    expect((await f.run("session_rotate", { confirm: true })).content).toContain("the handoff file is missing")
+    expect(f.updates.length).toBe(0)
+  })
+  test("rotate refuses an empty, stale or foreign handoff and removes the warning when it archives", async () => {
+    const dir = tempDir()
+    const f = await load({ outDir: dir }, { automations: [{ id: "aut_1", name: "nightly", directory: "/work", action: { to: { session: "ses_test_123456" } } }] })
+    await f.hooks.context({ sessionID: "ses_test_123456", agent: "build", model: { providerID: "p", id: "m" }, system: [{ type: "text", text: "x".repeat(4 * 800) }], messages: [], tools: {} })
+    expect(f.entries.has("session-handoff.sentinel")).toBe(true)
+    await f.run("session_handoff_write", { goal: "g", state: "s", next_steps: "n" })
+    const path = (await f.run("session_handoff_status", {})).content.match(/handoff=(\S+)/)![1]
+    const past = new Date(Date.now() - 3 * 86_400_000)
+    utimesSync(path, past, past)
+    const stale = await f.run("session_rotate", { confirm: true })
+    expect(stale.content).toContain("the handoff file is older than 1d")
+    expect(f.updates.length).toBe(0)
+    utimesSync(path, new Date(), new Date())
+    writeFileSync(path, "  \n")
+    expect((await f.run("session_rotate", { confirm: true })).content).toContain("the handoff file is empty")
+    writeFileSync(path, "# Session handoff\n\n- Session: ses_other_000001\n")
+    expect((await f.run("session_rotate", { confirm: true })).content).toContain("belongs to another session")
+    writeFileSync(path, "# Session handoff\n\n- Session: ses_test_123456\n\n## Goal\n\nFresh enough.\n")
+    const plan = await f.run("session_rotate", { confirm: true, archive: false })
+    expect(plan.content).toContain("automations pointing at this session=aut_1 (nightly) [/work]")
+    expect(f.entries.has("session-handoff.sentinel")).toBe(true)
+    const done = await f.run("session_rotate", { confirm: true })
+    expect(done.content).toContain("Archived session")
+    expect(done.content).toContain("aut_1 (nightly) [/work]")
+    expect(f.entries.has("session-handoff.sentinel")).toBe(false)
+    // Idempotent: a second call changes nothing.
+    const again = await f.run("session_rotate", { confirm: true, handoffPath: path })
+    expect(again.content).toContain("already archived")
+    expect(f.updates).toEqual([{ sessionID: "ses_test_123456", archived: true }])
+  })
+  test("a handoff written before a restart is found again on disk", async () => {
+    const dir = tempDir()
+    const first = await load({ outDir: dir })
+    const wrote = await first.run("session_handoff_write", { goal: "g", state: "s", next_steps: "n" })
+    expect(wrote.content).toContain("Wrote handoff")
+    const path = wrote.content.match(/Wrote handoff (\S+)/)![1]
+    await first.cleanup()
+    const second = await load({ outDir: dir })
+    const status = await second.run("session_handoff_status", {})
+    expect(status.content).toContain(`handoff=${path} (`)
+    expect(status.content).toContain("usable for rotation")
+    const done = await second.run("session_rotate", { confirm: true })
+    expect(done.content).toContain("Archived session")
+    expect(done.content).toContain(path)
   })
   test("rotate reports failure when archive is not confirmed", async () => {
     const f = await load({}, { hideArchived: true })

@@ -15,7 +15,8 @@ export function jsonChars(value: unknown): number {
   try {
     return JSON.stringify(value).length
   } catch {
-    return 0
+    // One element that cannot be serialized (a cycle, a BigInt) must not blank a whole message list.
+    return Array.isArray(value) ? value.reduce((sum, item) => sum + jsonChars(item), 0) : 0
   }
 }
 
@@ -97,5 +98,12 @@ export class LimitCache {
     const list = this.list
     if (!list) return null
     return limitFor(list, model)
+  }
+
+  /** Why `get` would return null for a model, in a word: the list could not be read, or the model is not in it. */
+  explain(model: { providerID: string; id: string }): "known" | "model-not-listed" | "list-unavailable" {
+    const list = this.list
+    if (!list) return "list-unavailable"
+    return limitFor(list, model) === null ? "model-not-listed" : "known"
   }
 }
