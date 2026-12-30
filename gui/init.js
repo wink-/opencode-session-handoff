@@ -280,7 +280,7 @@ module.exports = plugin.defineWindow((ctx) => {
                   color: item.ok ? "text-weak" : "status-danger",
                 }),
               ),
-              label("Cannot be automated: session ids inside documents, notes and other sessions' instructions. Update those by hand.", { key: "rotate-repoint-reminder", selectable: true }),
+              label("Cannot be automated: session ids inside documents, notes and other sessions' instructions, and plugin option allowlists in the OpenCode config (for example a coordinator allowlist in another plugin's options). Update those by hand.", { key: "rotate-repoint-reminder", selectable: true }),
             ])
           : label("Moves every automation whose target is this session to the new session, and reads each one back.", { key: "rotate-repoint-detail" }),
         steps.repoint
