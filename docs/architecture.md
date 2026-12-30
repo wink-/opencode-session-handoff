@@ -38,3 +38,22 @@ status: draft
 - Automation retargeting is not automated (2.6.7 exposes only create/list/delete).
 - No prompts except the `/rotate` instruction the user asks for; no network calls, credentials or session deletion.
 - A running server caches modules it has already imported (`src/*.ts`): a change to them takes effect at the next server start, not at the plugin reload.
+
+
+## Desktop component: the `/rotate` wizard
+
+```text
+gui/init.js ──Dialog.Open──▶ rendered steps (one button each)
+   │  Server.RequestAsync (server-write)        Server.RpcAsync (server-rpc)
+   ▼                                                 ▼
+POST /api/session/{old}/prompt  (handoff prompt)   POST /api/rpc/opencode.session-handoff/status
+POST /api/session               (replacement)      POST /api/rpc/opencode.session-handoff/policy
+GET  /api/session/{new}/message                    POST /api/rpc/opencode.session-handoff/rotate
+PATCH /api/experimental/automation/{id}
+PATCH /api/session/{old} (metadata.rotatedTo)  ──▶ index.ts ctx.rpc.register ──▶ src/rotate.ts (same gate as session_rotate)
+```
+
+- `gui/rotate.js` holds the state machine (`Wizard`) with every host call injected (`request`, `rpc`, the session store, the clock, `wait`); `gui/init.js` only wires it to `Sessions`, `Server`, `Dialog`, `Store`, `task` and renders the dialog. Progress is stored per session (`Store.SessionValue("rotate")`), so a closed dialog resumes the step it waited on.
+- Flow: overview loads RPC `status`, `GET /api/experimental/automation` and `GET /api/model?location[directory]=…`; step 1 posts the RPC-provided handoff prompt and polls `status` (2 s; usable handoff written after the click; idle for 6 s or 10 minutes → error with Retry); step 2 creates the session with rotation metadata and sends the RPC-provided first prompt, polling messages until an assistant text or an error finish; step 3 plans one `PATCH` per automation (full `action`, `to.session` and prompt ids replaced) and reads each back; step 4 (two clicks) sets `metadata["opencode.session-handoff"].rotatedTo` on the old session, then calls RPC `rotate` with `confirm: true`.
+- Stale answers are discarded by an attempt counter and a poll token; an RPC body always carries an `input` object (the server rejects one without it). No step runs without its button and the archive is refused until the replacement answered and step 3 ran.
+

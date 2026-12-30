@@ -5,13 +5,18 @@ targets:
   staging:
     host: null
     method: manual
-    healthcheck: "isolated OpenCode server (2.6.7 and 2.7.0 checked) lists opencode.session-handoff active with no failed record in GET /api/plugin?location[directory]=<dir>, GET /api/command lists rotate, and the server logs no ignored event subscription for the plugin; unit tests pass"
+    healthcheck: "isolated OpenCode server (2.6.7 and 2.7.0 checked) lists opencode.session-handoff active with no failed record in GET /api/plugin?location[directory]=<dir>, POST /api/rpc/opencode.session-handoff/policy answers handoffPrompt, GET /api/command lists no rotate (the Desktop wizard owns it), and the server logs no ignored event subscription for the plugin; unit tests, GUI host tests and the declarations type-check pass"
     requires_approval: false
   production:
     host: null
     method: manual
-    healthcheck: "plugin active with no failed record in /api/plugin; /rotate listed in /api/command; session_handoff_status answers; session_handoff_write creates a redacted handoff in outDir; session_rotate requires confirm:true and archives only with a handoff on record"
+    healthcheck: "plugin active with no failed record in /api/plugin; the wizard RPC answers; Desktop lists the plugin under Settings > Extensions > Plugins with server-write and server-rpc, and /rotate opens the dialog for the routed session (overview shows title, model, context, last handoff, automations); session_handoff_status answers; session_handoff_write creates a redacted handoff in outDir; session_rotate and RPC rotate require confirm:true and archive only with a handoff on record"
+  desktop:
+    host: null
+    method: manual
+    healthcheck: "Desktop > Settings > Extensions > Plugins shows opencode-session-handoff 0.3.0 enabled (server-write, server-rpc); /rotate opens the wizard; each step button enables after the previous step; the archive needs two clicks and the RPC"
+    requires_approval: true
     requires_approval: true
 rollback:
   method: remove_config_entry
-  notes: "Remove the plugin directory and its opencode.json(c) entry (config reloads live without restart), or restore the previous config backup. Updating plugin files: copy index.ts, src/ and package.json together; a running server keeps imported src/ modules cached, so a change to them takes effect at the next server start. Existing handoff Markdown files under outDir remain; no session or database state is modified except explicit session_rotate archives."
+  notes: "Server: remove the plugin directory and its opencode.json(c) entry (config reloads live without restart), or restore the previous config backup. Updating plugin files: copy index.ts, src/, gui/ and package.json together; a running server keeps imported src/ modules cached, so a change to them takes effect at the next server start. Desktop: remove <data>/plugins/opencode-session-handoff (Windows: the junction %APPDATA%\rune-opencode\plugins\opencode-session-handoff, or run scripts/install-windows.ps1 -Ref <previous tag>) and restart Desktop; the session store 'rotate' keeps only wizard progress and can stay. Existing handoff Markdown files under outDir remain; no session or database state is modified except explicit session_rotate/RPC rotate archives and the wizard's own prompts, replacement session, automation repoints and metadata marks."

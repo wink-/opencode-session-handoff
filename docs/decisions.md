@@ -28,4 +28,28 @@ Sessions grow until context compaction or manual rotation; workers and automatio
 - Warnings are non-disruptive and one per threshold; until the provider reports a first step the estimate is the uncalibrated payload estimate, and a calibration learned on one kind of content can lag when the content changes (it is smoothed and clamped).
 - Handoff content is operator-visible local data; redaction is a safety net, not a guarantee.
 - Users still retarget automations manually after rotation until OpenCode offers an automation update API.
-- `/rotate` costs a model turn in the session it is run in and depends on the agent following the instruction; the durable safety lies in the gated tool, not the command.
+- The agent-written handoff costs one model turn; the mechanical steps no longer depend on the agent following an instruction (see the wizard decision below).
+
+
+---
+
+# Decision: a deterministic Desktop wizard instead of an agent-driven `/rotate`
+
+## Context
+
+The first `/rotate` under the agent-driven policy (a server command that sent the whole rotation policy as a prompt) left two stale automation references behind and archived the old session before the replacement had answered. Every mechanical step depended on the agent reading and executing a long instruction.
+
+## Decision
+
+- The Desktop GUI plugin owns `/rotate`: a modal dialog performs the steps itself in a fixed order (handoff, replacement, repoint, archive), each behind its own button enabled when the previous step succeeded. The agent writes only the handoff text (`session_handoff_write`), asked by a prompt the server provides over RPC.
+- **The server `rotate` command was removed.** In the composer a *server* command with the same name wins over a Desktop plugin's local slash command: `run_slash` returns early when `GET /api/command` lists the typed name (OpenCode v2.6.7 `packages/desktop/features/composer-input/src/slash.rs`, unchanged on the `dev` branch at 2026-12-30; `anomalyco/opencode` has no `main` branch). Keeping both would keep the server command winning.
+- `server-write` permits every non-GET/HEAD `Server.RequestAsync` (no path exclusions in the 2.6.7 host or declarations), so the wizard patches automations and session metadata directly; `server-rpc` (implied by `server-write`) reaches the server plugin's RPC.
+- Prompt texts live in `src/policy.ts` and are fetched over RPC (`policy`), so the GUI never duplicates them. The archive goes through RPC `rotate`, which shares `rotateSession` with the `session_rotate` tool: one gate (confirm, handoff inside `outDir`, present, holding text, naming the session, not stale), one archive, one verification.
+
+## Consequences
+
+- Stale references and premature archives are prevented structurally: step 4 is disabled until the replacement answered and step 3 ran, and each repointed automation is read back and verified before the summary shows.
+- Without the server plugin's RPC (older server, plugin not loaded) the dialog still shows the overview from HTTP but offers no archive and says so; it never archives through a bare `PATCH`.
+- Session ids inside documents, notes and other sessions' instructions cannot be found or edited by the wizard; the dialog lists them as a reminder after step 3.
+- The dialog's look and the slash/palette registration can only be confirmed in a real Desktop; the tests run the real `gui/*.js` against a strict mock host built from the release's declarations and type-check them against the declarations themselves.
+

@@ -27,4 +27,5 @@ Reviewer: Oracle (independent code review + release audit)
 Date: 2026-12-26
 Re-check: 2026-12-30 (estimate calibration/compaction, handoff verification and staleness gating, idempotent redaction; 43 tests)
 Re-check: 2026-12-30 (`/rotate` command, compaction event name, 2.7.0 isolated verification; 44 tests)
+Re-check: 2026-12-30 (Desktop `/rotate` wizard: deterministic four-step rotation over RPC, server command removed for slash precedence, strict mock-host GUI tests and declarations type-check; 46 tests + GUI suites)
 Evidence links: `eval/results/`, `docs/log.md`

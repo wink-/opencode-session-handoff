@@ -1,14 +1,14 @@
 ---
 type: Project
 title: "opencode-session-handoff"
-description: "OpenCode V2 context-limit sentinel and structured local session handoff plugin with explicit confirmed rotation and a /rotate policy command"
+description: "OpenCode V2 context-limit sentinel and structured local session handoff plugin with explicit confirmed rotation and a Desktop /rotate wizard"
 tags: [project, opencode, plugin, context, handoff]
 x-lab-owner: "Oracle"
 x-lab-stage: evaluated
 x-lab-target: "opencode-plugin"
-x-lab-victory: "An OpenCode V2 plugin that estimates context fill, injects one-time threshold warnings, writes a redacted structured handoff, archives a session only on explicit confirmation with a handoff on record, and offers a /rotate command that sends that policy as a prompt, verified by unit/wiring tests and isolated-server load"
+x-lab-victory: "An OpenCode V2 plugin that estimates context fill, injects one-time threshold warnings, writes a redacted structured handoff, archives a session only on explicit confirmation with a handoff on record, and offers a Desktop /rotate wizard that performs the rotation steps deterministically (handoff, replacement, repoint, archive) over server RPC, verified by unit/wiring tests, strict mock-host GUI tests, a declarations type-check and isolated-server load"
 x-lab-created: "2026-12-26T14:53:56Z"
-x-lab-updated: "2026-12-30T20:48:18Z"
+x-lab-updated: "2026-12-30T22:40:00Z"
 ---
 
 # opencode-session-handoff
@@ -24,18 +24,20 @@ Make long-running session rotation safe and repeatable: warn before the context 
 - Context estimate + model limit cache, warn/critical instruction injection with hysteresis, exempt agents.
 - `session_handoff_write`, `session_handoff_status`, `session_rotate` tools with strict field validation and secret redaction.
 - Explicit confirmed archive via `session.update`; list matching automations for manual retargeting.
-- `/rotate [target model]` command that sends the rotation policy as a prompt; nothing rotates without the agent's explicit steps and `session_rotate`'s confirmation.
-- Tests and docs; no prompts other than the `/rotate` instruction, no credentials, network calls or automatic automation edits.
+- Wizard RPC (`status`, `policy`, `rotate`) sharing the `session_rotate` gate; prompt texts in `src/policy.ts`.
+- Desktop `/rotate [target model]` wizard (`gui/`): modal dialog, four button-gated steps, session-scoped progress, server-write (prompts, session, metadata, automation PATCH) and server-rpc.
+- Tests and docs; no prompts other than the two rotation prompts the user triggers, no credentials, no network calls outside the OpenCode server.
 
 ## Victory criteria
 
-- `bun test` (44 tests) and `eval/evaluate.sh` pass; plugin loads in an isolated OpenCode server (2.6.7 at first evaluation, 2.7.0 re-verified 2026-12-30) and registers hooks, tools and the `/rotate` command.
+- `bun test` (46 tests), `npm run test:gui` (manifest + strict mock-host GUI tests), the declarations type-check and `eval/evaluate.sh` pass; plugin loads in an isolated OpenCode server (2.6.7 at first evaluation, 2.7.0 re-verified 2026-12-30) and registers hooks, tools and the wizard RPC, with no server `rotate` command.
 - Threshold warnings fire once per level, clear correctly (including after compaction and model change), and never fire for exempt agents; the estimate is calibrated by provider prompt counts and status explains its source; handoffs validate/redact/render/write and are read back; rotation refuses without confirmation, or with a missing, empty, stale or foreign handoff, is idempotent, and verifies archive.
-- Limitations documented: heuristic estimate, redaction best-effort, automation retargeting manual on 2.6.7.
+- The wizard refuses without a routed session, an offline server, an unavailable RPC (no archive), an unknown target model, a stale handoff, and before the replacement answered; per-automation PATCH failures are reported per item.
+- Limitations documented: heuristic estimate, redaction best-effort, session ids inside documents/notes/other sessions' instructions are not repointed automatically.
 
 ## Non-goals
 
-- Exact tokenization, automatic prompt/summary generation, automatic automation retargeting, or deleting sessions.
+- Exact tokenization, automatic prompt/summary generation, editing documents or other sessions' instructions, or deleting sessions.
 
 ## Evaluation plan
 
