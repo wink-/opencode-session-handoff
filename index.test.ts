@@ -58,6 +58,45 @@ async function load(rawOptions?: Record<string, unknown>, opts: { limits?: numbe
   return { hooks, tools, lines, entries, updates, commands, prompts, sessionInfo, run, cleanup, dir, emit, rpc, rpcCall, subscribed: () => subscribed }
 }
 
+/** The JSON-schema keywords the RPC schemas use: enough to prove that what a handler returns satisfies the
+ * schema the plugin registers. The server validates RPC outputs just as strictly (a stray top-level `usable`
+ * in `required` made `status` fail with rpc.invalid_output on 2.7.0). Returns the first problem, or null. */
+function schemaProblem(schema: any, value: unknown, path = "$"): string | null {
+  if (!schema || typeof schema !== "object") return null
+  if ("anyOf" in schema) {
+    const problems = (schema.anyOf as any[]).map((option) => schemaProblem(option, value, path))
+    return problems.every(Boolean) ? `${path}: matches none of anyOf (${problems.filter(Boolean).join("; ")})` : null
+  }
+  const actual = value === null ? "null" : Array.isArray(value) ? "array" : typeof value
+  const types: string[] = schema.type === undefined ? [] : Array.isArray(schema.type) ? schema.type : [schema.type]
+  if (types.length) {
+    const fine = types.some((type) => type === actual || (type === "integer" && actual === "number" && Number.isInteger(value)))
+    if (!fine) return `${path}: expected ${types.join("|")}, got ${actual}`
+  }
+  if (actual === "object") {
+    const object = value as Record<string, unknown>
+    for (const key of schema.required ?? []) if (!(key in object)) return `${path}: missing required key ${key}`
+    for (const [key, sub] of Object.entries<any>(schema.properties ?? {})) {
+      if (key in object) {
+        const problem = schemaProblem(sub, object[key], `${path}.${key}`)
+        if (problem) return problem
+      }
+    }
+    if (schema.additionalProperties === false) {
+      const extra = Object.keys(object).filter((key) => !(key in (schema.properties ?? {})))
+      if (extra.length) return `${path}: unexpected keys ${extra.join(", ")}`
+    }
+  }
+  if (actual === "array" && schema.items) {
+    const items = value as unknown[]
+    for (let i = 0; i < items.length; i++) {
+      const problem = schemaProblem(schema.items, items[i], `${path}[${i}]`)
+      if (problem) return problem
+    }
+  }
+  return null
+}
+
 describe("plugin wiring", () => {
   test("defines plugin, registers context hook, three tools and the wizard RPC, no server command, logs active", async () => {
     const f = await load()
@@ -372,5 +411,24 @@ describe("plugin wiring", () => {
     const res = await f.run("session_rotate", { confirm: true })
     expect(res.content).toContain("archive was not confirmed; handoff kept")
     expect(f.updates).toEqual([{ sessionID: "ses_test_123456", archived: true }])
+  })
+  test("every RPC output satisfies the schema the plugin registers (the server validates outputs)", async () => {
+    const f = await load({}, { automations: [{ id: "aut_1", name: "nightly", action: { to: { session: "ses_test_123456" } } }] })
+    const output = (method: string) => f.rpc.definition.methods[method].output
+    const check = (method: string, value: unknown) => expect(schemaProblem(output(method), value)).toBeNull()
+    check("policy", await f.rpcCall("policy", {}))
+    check("policy", await f.rpcCall("policy", { target: "prov/chat", handoffPath: "/h/2026-01-01-handoff.md", sessionID: "ses_test_123456" }))
+    // No handoff yet: `handoff` is null and nothing else claims to be usable (a stray top-level `usable` in
+    // `required` made the real server reject this answer with rpc.invalid_output on 2.7.0).
+    const bare = await f.rpcCall("status", { sessionID: "ses_test_123456" })
+    expect(bare.handoff).toBeNull()
+    expect(bare).not.toHaveProperty("usable")
+    check("status", bare)
+    await f.run("session_handoff_write", { goal: "g", state: "s", next_steps: "n" })
+    check("status", await f.rpcCall("status", { sessionID: "ses_test_123456" }))
+    check("rotate", await f.rpcCall("rotate", { sessionID: "ses_test_123456", confirm: false }))
+    check("rotate", await f.rpcCall("rotate", { sessionID: "ses_test_123456", confirm: true, archive: false }))
+    check("rotate", await f.rpcCall("rotate", { sessionID: "ses_test_123456", confirm: true }))
+    check("rotate", await f.rpcCall("rotate", { sessionID: "ses_test_123456", confirm: true }))
   })
 })

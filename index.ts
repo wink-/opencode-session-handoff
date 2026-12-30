@@ -73,7 +73,7 @@ const RPC_STATUS_OUTPUT = {
     ratio: { type: ["number", "null"] }, tokens: { type: ["number", "null"] }, limit: { type: ["number", "null"] }, recommendation: { type: "string" },
     handoff: { anyOf: [HANDOFF_VIEW, { type: "null" }] }, text: { type: "string" },
   },
-  required: ["sessionID", "level", "ratio", "handoff", "usable", "text"],
+  required: ["sessionID", "level", "ratio", "handoff", "text"],
 }
 const RPC_POLICY_OUTPUT = {
   type: "object",

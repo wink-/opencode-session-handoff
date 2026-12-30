@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Load this plugin in a disposable OpenCode server (fresh config/data under a temp dir, free local port).
 # Exits 0 only when the isolated server reports the plugin active with no failed record, the wizard RPC answers
-# POST /api/rpc/opencode.session-handoff/policy, GET /api/command lists no server `rotate` (a server command would
+# POST /api/rpc/opencode.session-handoff/policy and /status (the server validates outputs against the registered
+# schemas), GET /api/command lists no server `rotate` (a server command would
 # shadow the Desktop wizard's `/rotate`), and the server ignored none of the plugin's event subscriptions.
 # Nothing of the host's own OpenCode is touched.
 set -euo pipefail
@@ -88,6 +89,27 @@ try:
         if not isinstance(rpc, dict) or "handoffPrompt" not in rpc or "replacementPrompt" not in rpc:
             print("FAIL: POST /api/rpc/opencode.session-handoff/policy did not answer the policy (" + json.dumps({"error": rpc_error, "output": rpc}) + ")", file=sys.stderr)
             sys.exit(1)
+        # The status RPC is the wizard's first call, and the server validates its output against the registered
+        # schema: a required key the handler does not return made it fail with rpc.invalid_output on 2.7.0 while
+        # every mock test passed. Ask it for a fresh session, which has no handoff on record.
+        probe_error = None
+        status = None
+        try:
+            req = urllib.request.Request(f"http://127.0.0.1:{port}/api/session", data=json.dumps({"title": "status probe", "location": {"directory": os.path.join(base, "work")}}).encode(), method="POST", headers={"Authorization": auth, "Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                probe = (json.loads(r.read()).get("data") or {}).get("id")
+            if not probe:
+                raise RuntimeError("the probe session has no id")
+            req = urllib.request.Request(f"http://127.0.0.1:{port}/api/rpc/opencode.session-handoff/status?location[directory]={loc}", data=json.dumps({"input": {"sessionID": probe}}).encode(), method="POST", headers={"Authorization": auth, "Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                status = json.loads(r.read()).get("output")
+        except urllib.error.HTTPError as error:
+            probe_error = "HTTP " + str(error.code) + ": " + error.read().decode("utf-8", "replace")[:300]
+        except Exception as error:
+            probe_error = str(error)
+        if probe_error or not isinstance(status, dict) or status.get("handoff") is not None or "usable" in status or not status.get("sessionID"):
+            print("FAIL: POST /api/rpc/opencode.session-handoff/status did not answer for a session without a handoff (" + json.dumps({"error": probe_error, "output": status}) + ")", file=sys.stderr)
+            sys.exit(1)
         # A server command named `rotate` would win over the Desktop plugin's local `/rotate` in the composer.
         names = []
         try:
@@ -105,7 +127,7 @@ try:
         if ignored:
             print("FAIL: the server ignored event types this plugin subscribes to:\n" + "\n".join(ignored[-3:]), file=sys.stderr)
             sys.exit(1)
-        print("PASS: isolated OpenCode server lists opencode.session-handoff active, wizard RPC answers, no server /rotate command, no ignored event subscriptions")
+        print("PASS: isolated OpenCode server lists opencode.session-handoff active, wizard RPC policy and status answer, no server /rotate command, no ignored event subscriptions")
         sys.exit(0)
     finally:
         proc.terminate()
