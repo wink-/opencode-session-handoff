@@ -13,14 +13,23 @@ export interface SessionState {
   ratio: number | null
   /** Prompt tokens the provider reported for the session's last step: input plus cache reads and writes. */
   observedInput: number | null
+  /** The payload estimate of the last request, before calibration. */
+  estimate: number | null
+  /** Provider prompt tokens divided by the payload estimate of the same request, smoothed: how far the
+   * character estimate runs below the provider's count. Null until the first step has been reported. */
+  calibration: number | null
+  /** Steps the provider has reported for the session, and model requests since the last handoff was written. */
+  steps: number
+  stepsSinceHandoff: number | null
   lastHandoffPath: string | null
+  handoffWrittenAt: number | null
   lastNotifiedAt: number | null
   lastSeenAt: number | null
 }
 
 export type Action =
   | { type: "notify"; level: "warn" | "critical"; ratio: number; text: string }
-  | { type: "clear"; reason: "below-threshold" | "model-changed" | "limit-unknown" }
+  | { type: "clear"; reason: "below-threshold" | "model-changed" | "limit-unknown" | "context-shrank" }
 
 export interface Observation {
   state: SessionState | null
@@ -30,6 +39,10 @@ export interface Observation {
 }
 
 export type Recommendation = "rotate-now" | "handoff-now" | "none" | "unknown-limit" | "exempt"
+
+/** What the reported token count rests on: the payload estimate alone, the estimate scaled by the provider's
+ * counts so far, or the provider's last prompt size because that is larger than the estimate. */
+export type EstimateSource = "none" | "payload" | "calibrated" | "provider"
 
 export interface Status {
   level: Level
@@ -41,7 +54,14 @@ export interface Status {
   notify: boolean
   notified: boolean
   observedInput: number | null
+  estimate: number | null
+  calibration: number | null
+  source: EstimateSource
+  steps: number
+  stepsSinceHandoff: number | null
   lastHandoffPath: string | null
+  handoffWrittenAt: number | null
+  lastSeenAt: number | null
   model: string | null
   recommendation: Recommendation
 }
@@ -52,6 +72,12 @@ export const RESET_MARGIN = 0.05
 
 export const INSTRUCTION_KEY = "session-handoff.sentinel"
 
+/** A payload smaller than this share of the previous request means the context was compacted or cut: the
+ * provider's last prompt size then describes a context that no longer exists. */
+export const SHRINK_RATIO = 0.6
+/** The calibration stays within these multiples of the payload estimate, so one odd step cannot swing it. */
+export const CALIBRATION_RANGE: readonly [number, number] = [0.5, 5]
+
 export const freshState = (): SessionState => ({
   level: "ok",
   model: null,
@@ -59,7 +85,12 @@ export const freshState = (): SessionState => ({
   limit: null,
   ratio: null,
   observedInput: null,
+  estimate: null,
+  calibration: null,
+  steps: 0,
+  stepsSinceHandoff: null,
   lastHandoffPath: null,
+  handoffWrittenAt: null,
   lastNotifiedAt: null,
   lastSeenAt: null,
 })
@@ -83,12 +114,13 @@ export function warningText(level: "warn" | "critical", tokens: number, limit: n
   )
 }
 
-/** The prompt size the provider reported for a step, when it reported one. */
+/** The prompt size the provider reported for a step, when it reported one: input plus cache reads and writes.
+ * A provider that reports no cache counts is still heard; one that reports no input is not. */
 export function observedPromptTokens(tokens: SessionTokens | undefined): number | null {
-  if (!tokens || typeof tokens !== "object") return null
-  const parts = [tokens.input, tokens.cache?.read, tokens.cache?.write]
-  if (!parts.every((part) => typeof part === "number" && Number.isFinite(part))) return null
-  return (parts as number[]).reduce((sum, part) => sum + part, 0)
+  if (!tokens || typeof tokens !== "object" || !Number.isFinite(tokens.input)) return null
+  const parts = [tokens.input, tokens.cache?.read ?? 0, tokens.cache?.write ?? 0]
+  if (!parts.every((part) => typeof part === "number" && Number.isFinite(part) && part >= 0)) return null
+  return parts.reduce((sum, part) => sum + part, 0)
 }
 
 export class Sentinel {
@@ -105,8 +137,8 @@ export class Sentinel {
     return this.options.exemptAgents.includes(agent)
   }
 
-  /** Called with each model request. Decides the level from the larger of the estimate and the last reported
-   * prompt size, and returns the instruction to inject or remove, at most one per level change. */
+  /** Called with each model request. Decides the level from the larger of the calibrated estimate and the last
+   * reported prompt size, and returns the instruction to inject or remove, at most one per level change. */
   async observe(input: {
     sessionID: string
     agent: string
@@ -120,22 +152,32 @@ export class Sentinel {
     const actions: Action[] = []
     const key = modelKey(input.model)
     const limit = await this.limits(input.model)
-    const effective = Math.max(input.tokens, state.observedInput ?? 0)
-    const ratio = limit ? effective / limit : null
     const changed = state.model !== null && state.model !== key
+    if (changed) {
+      // A new model means a new limit and a new tokenizer: warn again on its terms, and drop the old model's
+      // warning, prompt size and calibration first.
+      if (state.level !== "ok") actions.push({ type: "clear", reason: "model-changed" })
+      state.level = "ok"
+      state.observedInput = null
+      state.calibration = null
+    }
+    const shrank = state.estimate !== null && input.tokens < state.estimate * SHRINK_RATIO
+    if (shrank) state.observedInput = null
+    const calibrated = input.tokens * (state.calibration ?? 1)
+    const observed = state.observedInput
+    const effective = Math.max(calibrated, observed ?? 0)
+    const source: EstimateSource = observed !== null && observed >= calibrated ? "provider" : state.calibration !== null ? "calibrated" : "payload"
+    const ratio = limit ? effective / limit : null
     state.model = key
+    state.estimate = input.tokens
     state.tokens = effective
     state.limit = limit
     state.ratio = ratio
     state.lastSeenAt = input.now
-    if (changed) {
-      // A new model means a new limit: warn again on its terms, and drop the old model's warning first.
-      if (state.level !== "ok") actions.push({ type: "clear", reason: "model-changed" })
-      state.level = "ok"
-    }
+    if (state.stepsSinceHandoff !== null) state.stepsSinceHandoff += 1
     const level: Level = ratio === null ? "ok" : ratio >= this.options.criticalAt ? "critical" : ratio >= this.options.warnAt ? "warn" : "ok"
     if (state.level !== "ok" && level === "ok" && (ratio === null || ratio <= this.options.warnAt - RESET_MARGIN)) {
-      actions.push({ type: "clear", reason: ratio === null ? "limit-unknown" : "below-threshold" })
+      actions.push({ type: "clear", reason: ratio === null ? "limit-unknown" : shrank ? "context-shrank" : "below-threshold" })
       state.level = "ok"
     } else if (level !== "ok" && level !== state.level) {
       actions.push({ type: "notify", level, ratio: ratio as number, text: warningText(level, effective, limit, ratio as number) })
@@ -145,18 +187,33 @@ export class Sentinel {
     return { state, ratio, actions }
   }
 
-  /** The provider's token count for the session's last step. */
+  /** The provider's token count for the session's last step. The prompt it describes is the one the last
+   * estimate measured, so the two set the calibration; the count also floors the next estimate. */
   noteStep(sessionID: string, tokens: SessionTokens | undefined): void {
     const state = this.states.get(sessionID)
     if (!state) return
     const observed = observedPromptTokens(tokens)
-    if (observed !== null) state.observedInput = observed
+    if (observed === null) return
+    if (state.estimate !== null && state.estimate > 0) {
+      const factor = Math.min(CALIBRATION_RANGE[1], Math.max(CALIBRATION_RANGE[0], observed / state.estimate))
+      state.calibration = state.calibration === null ? factor : (state.calibration + factor) / 2
+    }
+    state.observedInput = observed
+    state.steps += 1
+  }
+
+  /** The session was compacted: the provider's last prompt size no longer describes the context. */
+  noteCompacted(sessionID: string): void {
+    const state = this.states.get(sessionID)
+    if (!state) return
+    state.observedInput = null
   }
 
   recordHandoff(sessionID: string, path: string, now: number): void {
     const state = this.states.get(sessionID) ?? freshState()
     state.lastHandoffPath = path
-    state.lastSeenAt = now
+    state.handoffWrittenAt = now
+    state.stepsSinceHandoff = 0
     this.states.set(sessionID, state)
   }
 
@@ -193,7 +250,14 @@ export class Sentinel {
       notify: this.options.notify,
       notified: state.level !== "ok",
       observedInput: state.observedInput,
+      estimate: state.estimate,
+      calibration: state.calibration,
+      source: state.estimate === null ? "none" : state.observedInput !== null && state.observedInput >= state.estimate * (state.calibration ?? 1) ? "provider" : state.calibration !== null ? "calibrated" : "payload",
+      steps: state.steps,
+      stepsSinceHandoff: state.stepsSinceHandoff,
       lastHandoffPath: state.lastHandoffPath,
+      handoffWrittenAt: state.handoffWrittenAt,
+      lastSeenAt: state.lastSeenAt,
       model: state.model,
       recommendation,
     }

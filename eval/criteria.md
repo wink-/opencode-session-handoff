@@ -14,7 +14,7 @@ and rationale on the promotion PR or in `docs/`.
 | --- | --- | --- | --- |
 | Clarity of purpose and scope | 1 | 2 | Clear plugin boundary, documented non-goals and limits. |
 | Correctness and reliability | 2 | 2 | Unit/wiring suites, independent review fixes and isolated 2.6.7 load pass. |
-| Usability / design quality | 1 | 2 | Validated options, tools and concise status/error messages. |
+| Usability / design quality | 1 | 2 | Validated options, tools and concise status/error messages; status explains estimate source and handoff usability (2026-12-30). |
 | Maintainability and docs | 1 | 2 | OKF docs, decision records and change log kept current. |
 | Deployment and rollback readiness | 2 | 2 | Config-only manual install; remove entry/restore config rolls back; manifest documents state. |
 
@@ -25,4 +25,5 @@ and rationale on the promotion PR or in `docs/`.
 
 Reviewer: Oracle (independent code review + release audit)
 Date: 2026-12-26
+Re-check: 2026-12-30 (estimate calibration/compaction, handoff verification and staleness gating, idempotent redaction; 43 tests)
 Evidence links: `eval/results/`, `docs/log.md`

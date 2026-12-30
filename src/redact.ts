@@ -23,6 +23,8 @@ export type RedactionKind =
   | "cookie"
   | "query-secret"
   | "secret-key"
+  | "webhook-url"
+  | "basic-auth-flag"
 
 export type RedactionCounts = Partial<Record<RedactionKind, number>>
 
@@ -43,13 +45,14 @@ interface Rule {
 const RULES: Rule[] = [
   { kind: "private-key", pattern: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, replacement: "[redacted:private-key]" },
   { kind: "private-key", pattern: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]{0,4096}/g, replacement: "[redacted:private-key]" },
-  { kind: "cookie", pattern: /\b((?:Set-)?Cookie\s*:\s*)[^\n]+/gi, replacement: "$1[redacted:cookie]" },
+  { kind: "cookie", pattern: /\b((?:Set-)?Cookie\s*:\s*)(?!\s*\[redacted:)[^\n]+/gi, replacement: "$1[redacted:cookie]" },
   { kind: "labelled-secret", pattern: /\b(server\s+password)(\s+)([^\s"']{12,})/gi, replacement: "$1$2[redacted:labelled-secret]" },
   {
     // A label before a colon, or an assignment: the value runs to the end of the line, quoted or not. A value that
     // says there is nothing to hide ("none", "not set") is left alone.
     kind: "labelled-secret",
-    pattern: /((?:\b(?:[A-Za-z0-9]+_)*(?:api[_-]?key|apikey|access[_-]?key|private[_-]?key|secret[_-]?key|client[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|password|passwd|pwd|secret|token)\b)\s*["']?\s*[:=]\s*)(?!\s*(?:none|n\/a|na|unknown|pending|tbd|not (?:set|used|recorded|present|needed))\b)(?:"[^"\n]*"|'[^'\n]*'|[^\n]+)/gi,
+    // A label directly after `?` or `&` is a query parameter, which the query rule judges by its value length.
+    pattern: /((?<![?&])(?:\b(?:[A-Za-z0-9]+_)*(?:api[_-]?key|apikey|access[_-]?key|private[_-]?key|secret[_-]?key|client[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|signing[_-]?key|encryption[_-]?key|license[_-]?key|ssh[_-]?key|password|passwd|pwd|secret|token)\b)\s*["']?\s*[:=]\s*)(?!\s*(?:none|n\/a|na|unknown|pending|tbd|not (?:set|used|recorded|present|needed))\b)(?!\s*\[redacted:[a-z-]+\])(?:"[^"\n]*"|'[^'\n]*'|[^\n]+)/gi,
     replacement: "$1[redacted:labelled-secret]",
   },
   {
@@ -57,13 +60,13 @@ const RULES: Rule[] = [
     // characters or more with a digit or a capital, or sixteen or more. So prose survives: "the secret is that ...",
     // "pwd is the project root", "the server password is printed once".
     kind: "labelled-secret",
-    pattern: /((?:\b(?:[A-Za-z0-9]+_)*(?:api[_-]?key|apikey|access[_-]?key|private[_-]?key|secret[_-]?key|client[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|password|passwd|secret|token)\b)\s*["']?\s* is \s*)(["']?)(?:(?=[^\s"',;)}\]]*[0-9A-Z])[^\s"',;)}\]]{8,}|[^\s"',;)}\]]{16,})/gi,
+    pattern: /((?:\b(?:[A-Za-z0-9]+_)*(?:api[_-]?key|apikey|access[_-]?key|private[_-]?key|secret[_-]?key|client[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|signing[_-]?key|encryption[_-]?key|license[_-]?key|ssh[_-]?key|password|passwd|secret|token)\b)\s*["']?\s* is \s*)(["']?)(?:(?=[^\s"',;)}\]]*[0-9A-Z])[^\s"',;)}\]]{8,}|[^\s"',;)}\]]{16,})/gi,
     replacement: "$1[redacted:labelled-secret]",
   },
   { kind: "aws-secret-key", pattern: /\b(AWS_SECRET_ACCESS_KEY|AWS_SECRET_KEY|aws_secret_access_key)(["']?\s*[:=>]\s*["']?)[A-Za-z0-9/+=]{30,}(["']?)/gi, replacement: "$1$2[redacted:aws-secret-key]" },
-  { kind: "url-credential", pattern: /\b([a-z][a-z0-9+.-]*:\/\/)[^\s\/@:"']+:[^\s\/@"']+@/gi, replacement: "$1[redacted:url-credential]@" },
+  { kind: "url-credential", pattern: /\b([a-z][a-z0-9+.-]*:\/\/)(?!\[redacted:)[^\s\/@:"']+:[^\s\/@"']+@/gi, replacement: "$1[redacted:url-credential]@" },
   // A query value of twelve characters or more; `?key=name` and `?token=page-2` are parameters, not secrets.
-  { kind: "query-secret", pattern: /([?&](?:sig|signature|token|key|secret|password|access_token)=)([^&#\s"']{12,})/gi, replacement: "$1[redacted:query-secret]" },
+  { kind: "query-secret", pattern: /([?&](?:sig|signature|token|key|secret|password|access_token|client_secret|api[_-]?key|apikey|x-amz-signature|x-amz-credential|x-amz-security-token|x-goog-signature)=)(?!\[redacted:)([^&#\s"']{12,})/gi, replacement: "$1[redacted:query-secret]" },
   { kind: "bearer-token", pattern: /\b(Bearer|Basic|Token)\s+[A-Za-z0-9\-._~+/=]{12,}/g, replacement: "$1 [redacted:bearer-token]" },
   { kind: "github-token", pattern: /\bgh[pousr]_[A-Za-z0-9]{20,}\b/g, replacement: "[redacted:github-token]" },
   { kind: "github-token", pattern: /\bgh[A-Za-z0-9]{36,}\b/g, replacement: "[redacted:github-token]" },
@@ -80,6 +83,11 @@ const RULES: Rule[] = [
   { kind: "npm-token", pattern: /\bnpm_[A-Za-z0-9]{16,}\b/g, replacement: "[redacted:npm-token]" },
   { kind: "huggingface-token", pattern: /\bhf_[A-Za-z0-9]{20,}\b/g, replacement: "[redacted:huggingface-token]" },
   { kind: "stripe-key", pattern: /\b[sr]k_(?:live|test)_[A-Za-z0-9]{10,}\b/g, replacement: "[redacted:stripe-key]" },
+  // A webhook address is a credential in a URL path: whoever has it can post as the integration.
+  { kind: "webhook-url", pattern: /https?:\/\/hooks\.slack\.com\/services\/[A-Za-z0-9/_-]+/gi, replacement: "[redacted:webhook-url]" },
+  { kind: "webhook-url", pattern: /https?:\/\/(?:[a-z0-9-]+\.)*discord(?:app)?\.com\/api\/webhooks\/\d+\/[A-Za-z0-9_-]+/gi, replacement: "[redacted:webhook-url]" },
+  // `curl -u user:password` or `--user=user:password`: the pair is one argument, so no label rule sees it.
+  { kind: "basic-auth-flag", pattern: /(\s(?:--user|-u)(?:\s+|=)(["']?))(?!\[redacted:)[^\s"'@:]+:[^\s"']+/g, replacement: "$1[redacted:basic-auth-flag]" },
  ]
 
 /** True when the text still holds something a rule would match, so a placeholder cannot be re-expanded. */

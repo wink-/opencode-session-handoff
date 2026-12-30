@@ -8,7 +8,7 @@ x-lab-stage: evaluated
 x-lab-target: "opencode-plugin"
 x-lab-victory: "An OpenCode V2 plugin that estimates context fill, injects one-time threshold warnings, writes a redacted structured handoff, and archives a session only on explicit confirmation with a handoff on record, verified by unit/wiring tests and isolated-server load"
 x-lab-created: "2026-12-26T14:53:56Z"
-x-lab-updated: "2026-12-26T20:30:33Z"
+x-lab-updated: "2026-12-30T05:05:00Z"
 ---
 
 # opencode-session-handoff
@@ -28,8 +28,8 @@ Make long-running session rotation safe and repeatable: warn before the context 
 
 ## Victory criteria
 
-- `bun test` (30 tests) and `eval/evaluate.sh` pass; plugin loads in OpenCode 2.6.7 isolated server and registers hooks/tools.
-- Threshold warnings fire once per level, clear correctly, and never fire for exempt agents; handoffs validate/redact/render/write; rotation refuses without confirmation or handoff and verifies archive.
+- `bun test` (43 tests) and `eval/evaluate.sh` pass; plugin loads in OpenCode 2.6.7 isolated server and registers hooks/tools.
+- Threshold warnings fire once per level, clear correctly (including after compaction and model change), and never fire for exempt agents; the estimate is calibrated by provider prompt counts and status explains its source; handoffs validate/redact/render/write and are read back; rotation refuses without confirmation, or with a missing, empty, stale or foreign handoff, is idempotent, and verifies archive.
 - Limitations documented: heuristic estimate, redaction best-effort, automation retargeting manual on 2.6.7.
 
 ## Non-goals
@@ -38,7 +38,7 @@ Make long-running session rotation safe and repeatable: warn before the context 
 
 ## Evaluation plan
 
-- Objective: `bash scripts/test.sh` (`bun test`, 30 tests), `bash eval/evaluate.sh` (tests + OKF validation when lab CLI present), isolated OpenCode 2.6.7 server load.
+- Objective: `bash scripts/test.sh` (`bun test`, 43 tests), `bash eval/evaluate.sh` (tests + OKF validation when lab CLI present), isolated OpenCode 2.6.7 server load.
 - Judgment: `eval/criteria.md`.
 - Promotion target: `opencode-plugin`; manual install on a host's OpenCode config, requires approval.
 
@@ -46,3 +46,4 @@ Make long-running session rotation safe and repeatable: warn before the context 
 
 - 2026-12-26: Chartered and built with context sentinel, handoff writer, rotation tool, tests and docs; stage `lab`.
 - 2026-12-26: Independent review hardening, isolated 2.6.7 load evidence, and `lab eval` pass; stage `evaluated`.
+- 2026-12-30: Long-session hardening: estimate calibration and compaction handling, handoff read-back/staleness gating/restart discovery, idempotent redaction, rotation idempotency; 43 tests.

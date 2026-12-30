@@ -1,12 +1,12 @@
 // The OpenCode V2 server plugin: context sentinel, structured handoff tools and explicit confirmed rotation.
 import { Plugin } from "@opencode/plugin"
-import { mkdir, writeFile, readFile, rename, unlink, stat } from "node:fs/promises"
+import { mkdir, writeFile, readFile, rename, unlink, stat, readdir } from "node:fs/promises"
 import { homedir } from "node:os"
 import * as nodePath from "node:path"
 import { validateOptions, type Options } from "./src/options.ts"
 import { estimateContext, LimitCache } from "./src/estimate.ts"
 import { Sentinel, INSTRUCTION_KEY, sessionAlias } from "./src/sentinel.ts"
-import { writeHandoff } from "./src/handoff.ts"
+import { findLatestHandoff, handoffProblem, inspectHandoff, writeHandoff, type HandoffFileInfo } from "./src/handoff.ts"
 import type { ContextEvent, HandoffDeps, ServerEvent, SessionInfoLike, SessionTokens, ToolExecutorContext } from "./src/types.ts"
 
 type AnyContext = {
@@ -32,6 +32,8 @@ const deps: HandoffDeps = {
     unlink: (path) => unlink(path),
     readFile: (path) => readFile(path, "utf-8"),
     stat: (path) => stat(path),
+    readFile: (path) => readFile(path, "utf-8"),
+    readdir: (path) => readdir(path),
   },
   path: nodePath,
   now: () => new Date(),
@@ -39,12 +41,55 @@ const deps: HandoffDeps = {
 
 const SYSTEM = "You are an OpenCode session nearing its context limit. Write a concise structured handoff before rotating: goal, state, decisions, evidence (paths/commands), open questions, next steps. Never include secrets, tokens or passwords."
 
-function statusText(status: ReturnType<Sentinel["status"]>, handoffPath: string | null): string {
+/** One automation of the rotation list: its id, its name and its directory when the server reports them. */
+function automationLabel(row: { id?: unknown; name?: unknown; directory?: unknown }): string {
+  const id = row.id === undefined || row.id === null ? "unknown" : String(row.id)
+  const name = typeof row.name === "string" && row.name.trim() ? ` (${row.name.trim()})` : ""
+  const directory = typeof row.directory === "string" && row.directory.trim() ? ` [${row.directory.trim()}]` : ""
+  return `${id}${name}${directory}`
+}
+
+/** A duration in the largest unit that keeps it above one: `40m`, `3h`, `2d`. */
+function agoText(ms: number): string {
+  if (ms < 60_000) return `${Math.max(0, Math.round(ms / 1000))}s`
+  if (ms < 3_600_000) return `${Math.round(ms / 60_000)}m`
+  if (ms < 86_400_000) return `${Math.round(ms / 3_600_000)}h`
+  return `${Math.round(ms / 86_400_000)}d`
+}
+
+function limitNote(status: ReturnType<Sentinel["status"]>, limits: LimitCache): string {
+  if (status.ratio !== null || status.model === null) return ""
+  const reason = limits.explain(status.model === "" ? { providerID: "", id: "" } : { providerID: status.model.split("/")[0], id: status.model.split("/").slice(1).join("/") })
+  return reason === "model-not-listed" ? " (the model is not in the model list, so no ratio can be computed)" : reason === "list-unavailable" ? " (the model list could not be read, so no ratio can be computed)" : ""
+}
+
+/** The handoff line of a status: path, size, age, and whether it could still carry a rotation. */
+function handoffText(path: string | null, info: HandoffFileInfo | null, now: number, maxAgeMs: number): string {
+  if (!path) return "none"
+  if (!info || !info.exists) return `${path} (missing)`
+  const parts: string[] = []
+  if (info.size !== null) parts.push(`${info.size} bytes`)
+  if (info.modifiedAt !== null) parts.push(`written ${agoText(now - info.modifiedAt)} ago`)
+  const problem = handoffProblem(info, now, maxAgeMs)
+  parts.push(problem ? `unusable: ${problem}` : "usable for rotation")
+  return `${path} (${parts.join(", ")})`
+}
+
+function statusText(status: ReturnType<Sentinel["status"]>, handoff: string, limit: string): string {
   const ratio = status.ratio === null ? "unknown" : `${Math.round(status.ratio * 100)}%`
+  const calibration = status.calibration === null ? "none yet" : `x${status.calibration.toFixed(2)}`
+  const source = {
+    none: "no request measured yet",
+    payload: "payload estimate only (the provider has not reported a step)",
+    calibrated: "payload estimate scaled by the provider's prompt counts so far",
+    provider: "the provider's last prompt count (larger than the estimate)",
+  }[status.source]
+  const lastRequest = status.lastSeenAt === null ? "never" : new Date(status.lastSeenAt).toISOString()
   return [
-    `level=${status.level} tokens=${status.tokens ?? "unknown"} limit=${status.limit ?? "unknown"} ratio=${ratio} warnAt=${status.warnAt} criticalAt=${status.criticalAt} recommendation=${status.recommendation}`,
-    `model=${status.model ?? "unknown"} notified=${status.notified} observedInput=${status.observedInput ?? "unknown"}`,
-    `handoff=${handoffPath ?? "none"}`,
+    `level=${status.level} tokens=${status.tokens ?? "unknown"} limit=${status.limit ?? "unknown"}${limit} ratio=${ratio} warnAt=${status.warnAt} criticalAt=${status.criticalAt} recommendation=${status.recommendation}`,
+    `model=${status.model ?? "unknown"} notified=${status.notified} notify=${status.notify} observedInput=${status.observedInput ?? "unknown"}`,
+    `estimate=${status.estimate ?? "unknown"} calibration=${calibration} source=${source} steps=${status.steps} lastRequest=${lastRequest}`,
+    `handoff=${handoff} stepsSinceHandoff=${status.stepsSinceHandoff ?? "no handoff on record"}`,
   ].join("\n")
 }
 
@@ -56,6 +101,12 @@ export default Plugin.define({
   id: "opencode.session-handoff",
   async setup(ctx) {
     const context = ctx as unknown as AnyContext
+    /** The handoff on record for a session, or the newest one on disk that names it (after a server restart). */
+    const recordedHandoff = async (sessionID: string): Promise<{ path: string } | null> => {
+      const recorded = sentinel.handoffPath(sessionID)
+      if (recorded) return { path: recorded }
+      return findLatestHandoff(deps, options, sessionID)
+    }
     const options: Options = validateOptions(context.options ?? {}, { path: nodePath, home: homedir() })
     const log = options.log
     const limits = new LimitCache(() => context.model.list({ types: ["chat"] }), options.limitCacheMs, () => Date.now())
@@ -100,15 +151,18 @@ export default Plugin.define({
       void (async () => {
         try {
           for await (const event of context.event!.subscribe({
-            types: ["session.step.ended", "session.archived", "session.deleted"],
+            types: ["session.step.ended", "session.compacted", "session.archived", "session.deleted"],
             signal: controller.signal,
           })) {
             const data = (event.data ?? {}) as Record<string, unknown>
             const sessionID = typeof data.sessionID === "string" ? data.sessionID : undefined
             if (!sessionID) continue
             if (event.type === "session.step.ended") {
-              const tokens = data.tokens as SessionTokens | undefined
+              // The counts sit on the event, or on its step part.
+              const tokens = (data.tokens ?? (data.part as { tokens?: SessionTokens } | undefined)?.tokens) as SessionTokens | undefined
               if (tokens && typeof tokens === "object") sentinel.noteStep(sessionID, tokens)
+            } else if (event.type === "session.compacted") {
+              sentinel.noteCompacted(sessionID)
             } else if (event.type === "session.archived" || event.type === "session.deleted") {
               sentinel.forget(sessionID)
             }
@@ -174,7 +228,9 @@ export default Plugin.define({
               const sessionID = toolContext?.sessionID
               if (!sessionID) return { content: "session_handoff_status refused: no session in tool context" }
               const status = sentinel.status(sessionID, sentinel.isExempt(String(toolContext?.agent ?? "")))
-              return { content: statusText(status, sentinel.handoffPath(sessionID)) }
+              const path = (await recordedHandoff(sessionID))?.path ?? null
+              const info = path ? await inspectHandoff(deps, path) : null
+              return { content: statusText(status, handoffText(path, info, Date.now(), options.maxHandoffAgeMs), limitNote(status, limits)) }
             },
           })
           editor.add({
@@ -195,14 +251,26 @@ export default Plugin.define({
               const sessionID = toolContext?.sessionID
               if (!sessionID) return { content: "session_rotate refused: no session in tool context" }
               if (input?.confirm !== true) return { content: "session_rotate refused: confirm:true is required" }
+              let current: SessionInfoLike | undefined
+              try { current = await context.session.get({ sessionID }) } catch {}
+              if (current?.time?.archived) {
+                return { content: `session_rotate: this session is already archived (at ${new Date(current.time.archived).toISOString()}); nothing to do. Retarget automations manually.` }
+              }
               let handoffPath: string | null = sentinel.handoffPath(sessionID)
               if (typeof input?.handoffPath === "string" && input.handoffPath.trim()) handoffPath = nodePath.resolve(input.handoffPath.trim())
+              if (!handoffPath) handoffPath = (await recordedHandoff(sessionID))?.path ?? null
               if (!handoffPath) return { content: "session_rotate refused: write a handoff with session_handoff_write first" }
               const root = options.outDir.endsWith(nodePath.sep) ? options.outDir : options.outDir + nodePath.sep
               if (!handoffPath.startsWith(root)) return { content: "session_rotate refused: handoffPath must be inside the configured outDir" }
-              let exists = false
-              try { exists = (await stat(handoffPath)).isFile() } catch {}
-              if (!exists) return { content: "session_rotate refused: handoff file does not exist" }
+              // The file is read back before anything is archived: it must be there, hold text, belong to this
+              // session, and be no older than `maxHandoffAgeMs`.
+              const info = await inspectHandoff(deps, handoffPath)
+              const problem = handoffProblem(info, Date.now(), options.maxHandoffAgeMs)
+              if (problem) {
+                const why = problem === "stale" ? `older than ${agoText(options.maxHandoffAgeMs)}` : problem
+                return { content: `session_rotate refused: the handoff file is ${why}; write a fresh handoff with session_handoff_write first` }
+              }
+              if (info.sessionID && info.sessionID !== sessionID) return { content: "session_rotate refused: the handoff file belongs to another session" }
               let automationIDs: string[] = []
               let automationListError = false
               try {
@@ -211,13 +279,17 @@ export default Plugin.define({
                 if (!Array.isArray(rows)) throw new Error("unavailable")
                 automationIDs = rows
                   .filter((row: any) => row?.action?.to?.session === sessionID || row?.sessionID === sessionID)
-                  .map((row: any) => String(row?.id ?? "unknown"))
+                  .map(automationLabel)
               } catch {
                 automationListError = true
               }
-              const automations = automationListError ? "could not be listed (check manually)" : automationIDs.length > 0 ? automationIDs.join(", ") : "none found"
+              const automations = automationListError ? "could not be listed (check manually)" : automationIDs.length > 0 ? automationIDs.join("; ") : "none found"
               if (input?.archive === false) {
                 return { content: `Rotation plan (not archived): handoff=${handoffPath}; automations pointing at this session=${automations}. Retarget automations manually, then call session_rotate with confirm:true.` }
+              }
+              // The warning has done its job; it should not linger in an archived session.
+              if (options.notify) {
+                try { await context.session.instructions.entry.remove({ sessionID, key: INSTRUCTION_KEY }) } catch {}
               }
               try {
                 await context.session.update({ sessionID, archived: true })

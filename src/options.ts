@@ -21,6 +21,8 @@ export interface Options {
   maxItems: number
   /** How long a model's context limit is reused before the model list is read again, in milliseconds. */
   limitCacheMs: number
+  /** How old a handoff may be when a rotation relies on it, in milliseconds; 0 turns the age check off. */
+  maxHandoffAgeMs: number
   /** Where the plugin logs. */
   log: PluginLogger
 }
@@ -43,6 +45,7 @@ export const DEFAULTS: Readonly<Omit<Options, "log" | "outDir">> = {
   maxFieldChars: 4000,
   maxItems: 50,
   limitCacheMs: 300_000,
+  maxHandoffAgeMs: 86_400_000,
 }
 
 export const OPTION_KEYS = [
@@ -55,6 +58,7 @@ export const OPTION_KEYS = [
   "maxFieldChars",
   "maxItems",
   "limitCacheMs",
+  "maxHandoffAgeMs",
   "log",
 ] as const
 
@@ -126,6 +130,11 @@ export function validateOptions(
   if (raw.maxFieldChars !== undefined) options.maxFieldChars = positiveInteger(raw.maxFieldChars, "maxFieldChars")
   if (raw.maxItems !== undefined) options.maxItems = positiveInteger(raw.maxItems, "maxItems")
   if (raw.limitCacheMs !== undefined) options.limitCacheMs = positiveInteger(raw.limitCacheMs, "limitCacheMs")
+  if (raw.maxHandoffAgeMs !== undefined) {
+    const value = raw.maxHandoffAgeMs
+    if (!finite(value) || !Number.isInteger(value) || value < 0) throw new OptionError("maxHandoffAgeMs must be a whole number of milliseconds, 0 or more")
+    options.maxHandoffAgeMs = value
+  }
   if (raw.log !== undefined) {
     if (typeof raw.log !== "function") throw new OptionError("log must be a function (injectable in tests; not a JSON setting)")
     options.log = raw.log as PluginLogger
