@@ -1,5 +1,8 @@
 # Documentation Update Log
 
+## 2026-12-31
+* **Update**: Added `scripts/install-unix.sh` for Linux and macOS: downloads the three GUI files into the `rune-opencode/plugins` folder Desktop scans beside its data directory (a Desktop user tier in `plugin_host/runtime/sources.rs`, separate from the server's own plugin directory). README install step names both installers and the per-OS folder.
+
 ## 2026-12-30
 * **Update**: Desktop `/rotate` wizard (`gui/`): a local slash command and palette command open a modal dialog that rotates the routed session in four button-gated steps (handoff, replacement, repoint references, archive) with session-scoped progress. The server plugin registers RPC methods `status`, `policy` and `rotate`; the `session_rotate` tool's body moved into `src/rotate.ts` and is shared with the RPC; the prompt texts moved to `src/policy.ts`. The server `rotate` command was removed because server commands shadow Desktop slash commands. Tests: 46 server tests, strict GUI host tests (`tests/test-gui.mjs`), manifest/schema tests, type-check against the v2.6.7 declarations; the isolated-load check now requires the RPC to answer and no server `rotate` command.
 * **Update**: Review fixes (verified on 2.7.0): the wizard reads the 2.7.0 message shape (`{cursor, data}`, items by `type`: assistant `content[]`, user text, idle `outcome`); idle is `time.idle` not older than `time.busy`; a failed automation PATCH blocks the archive until a retry succeeds; the policy RPC returns the server's `now` so a drifting Desktop clock cannot reject a fresh handoff; the idle grace is 15 s.
