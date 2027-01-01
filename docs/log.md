@@ -1,6 +1,9 @@
 # Documentation Update Log
 
 ## 2026-12-31
+* **Update**: Fixed three defects from the first live `/rotate` run (0.3.0 → 0.3.1): the status view's `model` keeps the session's variant (`provider/id#variant`) and the wizard's target picker accepts `#variant` keys whose base model is listed (the current key with its variant is the default "(current)" choice, a list entry's `variants` object expands into options, an unknown base is still refused), so a session on `provider/model#variant` is no longer rotated to the bare model; the replacement session's default title is now `<old title> — rotated YYYY-MM-DD` (local date, replacing an existing dated suffix instead of doubling it) in the field prefill, its placeholder and the step 2 fallback; and after the archive is confirmed the shared rotation appends a `## Successor` section (successor id from the old session's `rotatedTo` metadata plus the archive time in UTC) to the handoff — skipped without error when there is no successor, the file already names it, or the write fails, so the archive is never reported as failed because of the footer. The replacement prompt no longer asks the agent to record the id in the handoff (the server adds the successor line at archive); the daybook and session map remain the replacement's job. Tests: 49 server tests (status model with/without variant; footer written/skipped/idempotent/unwritable) and GUI suites (default target keeps the variant, typed variant accepted, unknown base refused, dated title right the first time and not growing on a second rotation).
+
+## 2026-12-30
 * **Update**: Added `scripts/install-unix.sh` for Linux and macOS: downloads the three GUI files into the `rune-opencode/plugins` folder Desktop scans beside its data directory (a Desktop user tier in `plugin_host/runtime/sources.rs`, separate from the server's own plugin directory). README install step names both installers and the per-OS folder.
 
 ## 2026-12-30

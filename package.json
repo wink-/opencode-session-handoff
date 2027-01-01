@@ -1,6 +1,6 @@
 {
   "name": "opencode-session-handoff",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "private": true,
   "type": "module",
   "description": "OpenCode V2 context-limit sentinel and structured session handoff plugin, with a Desktop /rotate wizard",
