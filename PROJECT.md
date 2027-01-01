@@ -41,7 +41,7 @@ Make long-running session rotation safe and repeatable: warn before the context 
 
 ## Evaluation plan
 
-- Objective: `bash scripts/test.sh` (`bun test`, 49 tests), `bash eval/evaluate.sh` (tests + OKF validation when lab CLI present), isolated OpenCode server load (active, `/rotate` listed, no ignored event subscriptions).
+- Objective: `bash scripts/test.sh` (`bun test`, 49 tests), `bash eval/evaluate.sh` (tests + OKF validation when a validator is installed), isolated OpenCode server load (active, `/rotate` listed, no ignored event subscriptions).
 - Judgment: `eval/criteria.md`.
 - Promotion target: `opencode-plugin`; manual install on a host's OpenCode config, requires approval.
 
