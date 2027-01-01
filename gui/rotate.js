@@ -350,7 +350,9 @@ function agoText(ms) {
   return `${Math.round(ms / 3_600_000)}h`
 }
 
-const ROTATED_SUFFIX = / — rotated (\d{4}-\d{2}-\d{2})$/
+// A previous rotation's suffix and whatever was appended after it — manual rotations may name the model,
+// e.g. "Support — rotated 2026-12-30 (glm-5.4)" — so a wizard rotation yields one dated suffix.
+const ROTATED_SUFFIX = / — rotated \d{4}-\d{2}-\d{2}.*$/
 
 /** The local date (`YYYY-MM-DD`) of `now`, a Date or a millisecond timestamp. */
 function localDate(now) {

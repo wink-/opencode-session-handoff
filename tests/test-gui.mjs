@@ -650,13 +650,16 @@ const openDialog = async (context, input = "") => {
 }
 {
   // The default successor title: the old title plus the local rotation date, replacing an existing dated
-  // suffix instead of growing a second one.
+  // suffix instead of growing a second one — including what a manual rotation appended after the date.
   const { logic } = boot({})
-  const first = logic.successorTitle("Oracle", new Date(2026, 11, 31, 8, 0))
-  assert.equal(first, "Oracle — rotated 2026-12-31")
-  assert.equal(logic.successorTitle(first, new Date(2027, 0, 2, 9, 30)), "Oracle — rotated 2027-01-02")
+  const first = logic.successorTitle("Support", new Date(2026, 11, 31, 8, 0))
+  assert.equal(first, "Support — rotated 2026-12-31")
+  assert.equal(logic.successorTitle(first, new Date(2027, 0, 2, 9, 30)), "Support — rotated 2027-01-02")
   assert.equal(logic.successorTitle(first, new Date(2026, 11, 31, 8, 0)), first, "the same day does not grow a second suffix")
   assert.equal(logic.successorTitle("", new Date(2026, 11, 31)), "", "no old title, no default")
+  // A manual rotation may name the model after the date; the wizard replaces it all.
+  assert.equal(logic.successorTitle("Support — rotated 2026-12-30 (glm-5.4)", new Date(2027, 0, 1, 8, 0)), "Support — rotated 2027-01-01")
+  assert.equal(logic.successorTitle("Support — rotated 2026-12-30 (glm-5.4) leftovers", new Date(2027, 0, 1, 8, 0)), "Support — rotated 2027-01-01", "everything from the dated suffix to the end goes")
 }
 {
   // The dialog prefills the title field (and its placeholder) with the dated default, and step 2 falls back
