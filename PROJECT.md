@@ -8,7 +8,7 @@ x-lab-stage: evaluated
 x-lab-target: "opencode-plugin"
 x-lab-victory: "An OpenCode V2 plugin that estimates context fill, injects one-time threshold warnings, writes a redacted structured handoff, archives a session only on explicit confirmation with a handoff on record, and offers a Desktop /rotate wizard that performs the rotation steps deterministically (handoff, replacement, repoint, archive) over server RPC, verified by unit/wiring tests, strict mock-host GUI tests, a declarations type-check and isolated-server load"
 x-lab-created: "2026-12-26T14:53:56Z"
-x-lab-updated: "2027-01-01T00:06:28Z"
+x-lab-updated: "2027-01-01T22:35:24Z"
 ---
 
 # opencode-session-handoff
