@@ -76,6 +76,48 @@ export async function automationsFor(deps: Pick<RotateDeps, "automations">, sess
   }
 }
 
+const METADATA_KEY = "opencode.session-handoff"
+
+/** The successor session id the wizard recorded in the old session's metadata, or null. */
+export function successorOf(session: SessionInfoLike | undefined): string | null {
+  const metadata = session?.metadata
+  if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) return null
+  const own = (metadata as Record<string, unknown>)[METADATA_KEY]
+  if (!own || typeof own !== "object" || Array.isArray(own)) return null
+  const rotatedTo = (own as Record<string, unknown>).rotatedTo
+  return typeof rotatedTo === "string" && rotatedTo.trim() ? rotatedTo.trim() : null
+}
+
+/**
+ * Appends the `## Successor` footer to the session's handoff file after the archive is confirmed. Every
+ * failure is a skip, never an error: the archive has already happened and must not be reported as failed
+ * because of a footer. Returns null when the footer was written, or why it was skipped.
+ */
+async function appendSuccessorFooter(deps: HandoffDeps, outDir: string, handoffPath: string, successorID: string, archivedAt: number): Promise<string | null> {
+  // The gate already checked this, but a rewrite is a new write: never touch a file outside the handoff directory.
+  const root = outDir.endsWith(deps.path.sep) ? outDir : outDir + deps.path.sep
+  if (!handoffPath.startsWith(root)) return "the handoff is outside the configured directory"
+  let text: string
+  try {
+    text = await deps.fs.readFile(handoffPath)
+  } catch {
+    return "the handoff file could not be read"
+  }
+  if (text.includes(successorID)) return "the handoff already names the successor"
+  // The section starts after a blank line, whether or not the file ends with one.
+  const separator = text.endsWith("\n") || text === "" ? "\n" : "\n\n"
+  const footer = `${separator}## Successor\n\n- Successor session: \`${successorID}\` (the old session was archived at ${new Date(archivedAt).toISOString()}).\n`
+  const temp = `${handoffPath}.tmp-${archivedAt}-${Math.random().toString(36).slice(2, 10)}`
+  try {
+    await deps.fs.writeFile(temp, text + footer, { mode: 0o600 })
+    await deps.fs.rename(temp, handoffPath)
+  } catch {
+    try { await deps.fs.unlink?.(temp) } catch {}
+    return "the handoff file could not be rewritten"
+  }
+  return null
+}
+
 /**
  * The rotation gate, then the archive. The gate: `confirm:true`, a session that is not archived yet, a handoff
  * path inside `outDir` (the one on record, or the newest on disk), and that file read back: present, holding
@@ -126,11 +168,22 @@ export async function rotateSession(deps: RotateDeps, input: RotateInput): Promi
   } catch {}
   if (!archived) return { ok: false, archived: false, changed: false, content: "session_rotate failed: archive was not confirmed; handoff kept", handoffPath, automationIDs: listed.ids, automationListError: listed.listError }
   deps.sentinel.forget(sessionID)
+  // The archive is done; the footer is best-effort. A missing successor, an unreadable or already updated
+  // file, or a failed write is a skip, never a failure of the rotation.
+  const successor = successorOf(current)
+  let footerNote: string
+  if (!successor) {
+    footerNote = "Successor footer skipped (no successor recorded in the session metadata)."
+  } else {
+    // A fresh reading of the clock: the footer names when the archive was confirmed, not when the gate started.
+    const outcome = await appendSuccessorFooter(deps.deps, deps.options.outDir, handoffPath, successor, deps.now())
+    footerNote = outcome === null ? "Successor footer written to the handoff." : `Successor footer skipped (${outcome}).`
+  }
   return {
     ok: true,
     archived: true,
     changed: true,
-    content: `Archived session (${sessionAlias(sessionID)}). Handoff=${handoffPath}. Automations to retarget manually=${automations}.`,
+    content: `Archived session (${sessionAlias(sessionID)}). Handoff=${handoffPath}. ${footerNote} Automations to retarget manually=${automations}.`,
     handoffPath,
     automationIDs: listed.ids,
     automationListError: listed.listError,

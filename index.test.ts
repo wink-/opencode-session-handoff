@@ -1,8 +1,8 @@
 // Plugin wiring with a mock @opencode/plugin and mock context: no server, credentials or network.
 import { afterEach, describe, expect, mock, test } from "bun:test"
-import { mkdtempSync, readFileSync, rmSync, writeFileSync, utimesSync } from "node:fs"
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync, utimesSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 
 const definitions: any[] = []
 mock.module("@opencode/plugin", () => ({ Plugin: { define(definition: any) { definitions.push(definition); return definition } } }))
@@ -140,6 +140,10 @@ describe("plugin wiring", () => {
     expect(filled.replacementPrompt).not.toContain("ses_test_123456")
     expect(filled.replacementPrompt).toContain("Verify the repository and operations state")
     expect(filled.replacementPrompt).toContain("next_steps")
+    // The replacement records the id in the daybook and session map, never in the handoff file: the server
+    // appends the successor line when the old session is archived.
+    expect(filled.replacementPrompt).toContain("Record the new session id in the daybook and session map")
+    expect(filled.replacementPrompt).toContain("Do not edit the handoff file")
   })
   test("status RPC returns the structured view with the tool's text", async () => {
     const f = await load({}, { limits: null })
@@ -206,6 +210,55 @@ describe("plugin wiring", () => {
     // Without a variant the key stays bare.
     f.sessionInfo.ses_test_123456.model = { providerID: "p", id: "m" }
     expect((await f.rpcCall("status", { sessionID: "ses_test_123456" })).model).toBe("p/m")
+  })
+  test("the rotation appends a successor footer, skips it cleanly, and stays idempotent", async () => {
+    // Written: the wizard recorded the successor in the old session's metadata before the rotation.
+    const dir = tempDir()
+    const f = await load({ outDir: dir })
+    f.sessionInfo.ses_test_123456.metadata = { "opencode.session-handoff": { rotatedTo: "ses_test_new000009" } }
+    await f.run("session_handoff_write", { goal: "g", state: "s", next_steps: "n" })
+    const path = (await f.run("session_handoff_status", {})).content.match(/handoff=(\S+)/)![1]
+    const started = Date.now()
+    const done = await f.run("session_rotate", { confirm: true })
+    expect(done.content).toContain("Archived session")
+    expect(done.content).toContain("Successor footer written to the handoff")
+    const md = readFileSync(path, "utf-8")
+    expect(md).toContain("## Successor")
+    expect(md).toContain("- Successor session: `ses_test_new000009` (the old session was archived at ")
+    const stamped = /archived at (\d{4}-\d{2}-\d{2}T\S+?)\)/.exec(md)![1]
+    expect(Date.parse(stamped)).toBeGreaterThanOrEqual(started - 1000)
+    // Skipped without error when the metadata names no successor.
+    const g = await load({ outDir: tempDir() })
+    await g.run("session_handoff_write", { goal: "g", state: "s", next_steps: "n" })
+    const gpath = (await g.run("session_handoff_status", {})).content.match(/handoff=(\S+)/)![1]
+    expect((await g.run("session_rotate", { confirm: true, archive: false })).content).not.toContain("Successor")
+    const plain = await g.run("session_rotate", { confirm: true })
+    expect(plain.content).toContain("Archived session")
+    expect(plain.content).toContain("Successor footer skipped (no successor recorded in the session metadata)")
+    expect(readFileSync(gpath, "utf-8")).not.toContain("## Successor")
+    // Idempotent: a rotation that runs against a handoff already carrying the footer skips it again.
+    const h = await load({ outDir: dir })
+    h.sessionInfo.ses_test_123456.metadata = { "opencode.session-handoff": { rotatedTo: "ses_test_new000009" } }
+    const again = await h.run("session_rotate", { confirm: true, handoffPath: path })
+    expect(again.content).toContain("Archived session")
+    expect(again.content).toContain("Successor footer skipped (the handoff already names the successor)")
+    const reread = readFileSync(path, "utf-8")
+    expect(reread.split("## Successor").length - 1).toBe(1)
+    expect((reread.match(/ses_test_new000009/g) ?? []).length).toBe(1)
+    // A footer that cannot be written never fails the archive.
+    const k = await load({ outDir: tempDir() })
+    k.sessionInfo.ses_test_123456.metadata = { "opencode.session-handoff": { rotatedTo: "ses_test_new000009" } }
+    await k.run("session_handoff_write", { goal: "g", state: "s", next_steps: "n" })
+    const kpath = (await k.run("session_handoff_status", {})).content.match(/handoff=(\S+)/)![1]
+    chmodSync(dirname(kpath), 0o500)
+    try {
+      const unwritable = await k.run("session_rotate", { confirm: true })
+      expect(unwritable.content).toContain("Archived session")
+      expect(unwritable.content).toContain("Successor footer skipped")
+      expect(k.updates).toEqual([{ sessionID: "ses_test_123456", archived: true }])
+    } finally {
+      chmodSync(dirname(kpath), 0o700)
+    }
   })
   test("rotate RPC runs the same gate and archive as the tool for an explicit session id", async () => {
     const f = await load({}, { automations: [{ id: "aut_1", name: "nightly", directory: "/work", action: { type: "prompt", prompt: "ping ses_test_123456", to: { session: "ses_test_123456" } } }, { id: "aut_other", action: { to: { session: "ses_other" } } }] })

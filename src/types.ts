@@ -46,6 +46,8 @@ export interface SessionInfoLike {
   time?: { created?: number; updated?: number; busy?: number; idle?: number; archived?: number | null }
   location?: { directory?: string }
   model?: { providerID?: string; id?: string; variant?: string }
+  /** Free-form session metadata; this plugin reads its own `opencode.session-handoff` record (rotatedTo). */
+  metadata?: Record<string, unknown>
 }
 
 /** The part of the session client this plugin calls. */
