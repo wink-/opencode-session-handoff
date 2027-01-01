@@ -64,11 +64,13 @@ Handoff files are local durable notes intended for the next session/operator; th
 ```bash
 bun test                       # 49 unit/wiring tests (mock hooks/context/event stream/RPC; temp dirs for handoffs)
 npm run test:gui               # node tests/test-package.mjs (manifest, schema, capabilities) && node tests/test-gui.mjs (strict mock host, fake Server, four-step happy path and refusals)
-bun tests/typecheck-gui.ts --dts <opencode.d.ts> --tsc <typescript/bin/tsc>   # gui/*.js against the release's real declarations
+PATH="$HOME/.local/bin:$PATH" bun tests/typecheck-gui.ts --dts <opencode.d.ts> --tsc <typescript/bin/tsc>   # gui/*.js against the release's real declarations
 bash eval/evaluate.sh
 bash scripts/lab.sh             # tests + isolated OpenCode load check when opencode is installed (active, wizard RPC answers, no server /rotate command, no ignored event subscriptions)
 ```
 
 The GUI tests carry `tests/contracts/` (allowlist generated from the v2.6.7 `opencode.d.ts` by `tests/tools/extract-contract.mjs`, plus the release's `plugin.schema.json` and its digest); refresh them when the plugin targets a newer release.
+
+The type-check gate's currently verified inputs (not a permanent dependency; take fresh ones when the plugin targets a newer release): the v2.6.7 declarations `@opencode/plugin/gui-experimental/opencode.d.ts` (contract 1.22) and tsc 7.1.2 (`typescript/bin/tsc`), read read-only from any local install that has them. `~/.local/bin` must be on PATH because the tsc launcher starts `node` via `env`, and node is not on PATH by default.
 
 Source: `index.ts` (hook/tools/RPC wiring), `src/options.ts`, `src/estimate.ts`, `src/redact.ts`, `src/sentinel.ts`, `src/handoff.ts`, `src/rotate.ts` (gate + archive + status view), `src/policy.ts` (prompt texts), `src/types.ts`; `gui/init.js` (dialog, wiring), `gui/rotate.js` (state machine, patch planning).
