@@ -186,7 +186,9 @@ function createContext(options = {}) {
   function statusOutput(sessionID) {
     const session = state.sessions[sessionID]
     return {
-      sessionID, title: session.title, agent: session.agent, model: session.model ? `${session.model.providerID}/${session.model.id}` : null,
+      sessionID, title: session.title, agent: session.agent,
+      // The server names the session's variant in the model key (`provider/id#variant`, src/rotate.ts).
+      model: session.model ? `${session.model.providerID}/${session.model.id}${session.model.variant ? `#${session.model.variant}` : ""}` : null,
       directory: session.directory, archived: state.archived && sessionID === OLD,
       // The server's rule (src/rotate.ts isIdle): an idle timestamp that is not older than the last busy start.
       idle: typeof session.time.idle === "number" && (typeof session.time.busy !== "number" || session.time.idle >= session.time.busy),
@@ -587,6 +589,64 @@ const openDialog = async (context, input = "") => {
   tree = context.render()
   assert.doesNotMatch(context.texts(tree), /not available/)
   assert.equal(context.store.get(OLD).target, "prov/chat")
+}
+{
+  // The session's model keeps its variant: the status names `prov/cur#high`, that key is the default target
+  // and the "(current)" option, and step 2 creates the replacement with the same variant.
+  const context = boot({})
+  context.state.sessions[OLD].model = { providerID: "prov", id: "cur", variant: "high" }
+  let tree = await openDialog(context)
+  const text = context.texts(tree)
+  assert.match(text, /Model: prov\/cur#high/)
+  assert.doesNotMatch(text, /not available/)
+  const select = context.find(tree, "rotate-target-select")
+  assert.equal(select.props.value, "prov/cur#high")
+  // The list's own options first, then the session's variant key appended as "(current)".
+  assert.deepEqual(select.props.options.map((option) => option.value), ["prov/cur", "prov/chat", "prov/cur#high"])
+  assert.equal(select.props.options.find((option) => option.value === "prov/cur#high").label, "Current#high (current)")
+  assert.equal(context.store.get(OLD).target, "prov/cur#high")
+  press(context.find(tree, "rotate-ask-handoff"))
+  await settle()
+  press(context.find(context.render(), "rotate-create-replacement"))
+  await settle()
+  const created = context.state.requests.find(([m, p]) => m === "POST" && p === "/api/session")
+  assert.deepEqual(created[2].model, { providerID: "prov", id: "cur", variant: "high" }, "step 2 creates the session with the variant")
+}
+{
+  // Pure target picking: a `#variant` key is valid when its base model is listed (and the current variant key
+  // becomes an option), a list entry's `variants` object expands into options, and an unknown base is refused.
+  const { logic } = boot({})
+  const accepted = logic.pickTarget(
+    [{ providerID: "prov", id: "cur", name: "Current" }, { providerID: "prov", id: "chat", name: "Chat", variants: { fast: {}, slow: {} } }],
+    "prov/cur#high",
+    "prov/chat#fast",
+  )
+  assert.equal(accepted.error, "")
+  assert.equal(accepted.key, "prov/chat#fast")
+  // The list's own options (base first, then its variants), then the session's variant key appended as "(current)".
+  assert.deepEqual(accepted.options.map((option) => option.value), ["prov/cur", "prov/chat", "prov/chat#fast", "prov/chat#slow", "prov/cur#high"])
+  assert.equal(accepted.options.find((option) => option.value === "prov/cur#high").label, "Current#high (current)")
+  const refused = logic.pickTarget([{ providerID: "prov", id: "cur" }], "prov/cur", "prov/nope#high")
+  assert.equal(refused.key, "prov/nope#high")
+  assert.match(refused.error, /The requested target model "prov\/nope#high" is not available for this directory/)
+}
+{
+  // Through the dialog: a typed variant with a known base is accepted and reaches POST /api/session; a
+  // variant on an unknown base is refused like the base itself.
+  const context = boot({})
+  let tree = await openDialog(context, "prov/nope#high")
+  assert.match(context.texts(tree), /The requested target model "prov\/nope#high" is not available for this directory/)
+  context.find(tree, "rotate-target-select").props.onChange({ kind: "change", value: "prov/chat#fast" })
+  await settle()
+  tree = context.render()
+  assert.doesNotMatch(context.texts(tree), /not available/)
+  assert.equal(context.store.get(OLD).target, "prov/chat#fast")
+  press(context.find(tree, "rotate-ask-handoff"))
+  await settle()
+  press(context.find(context.render(), "rotate-create-replacement"))
+  await settle()
+  const created = context.state.requests.find(([m, p]) => m === "POST" && p === "/api/session")
+  assert.deepEqual(created[2].model, { providerID: "prov", id: "chat", variant: "fast" })
 }
 {
   // Stale handoff: the server reports it unusable, so step 1 keeps waiting (and the session going idle

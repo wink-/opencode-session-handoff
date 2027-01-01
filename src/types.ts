@@ -45,7 +45,7 @@ export interface SessionInfoLike {
   /** `busy` is the last run's start and stays after it; `idle` is set when the run ended (the later one wins). */
   time?: { created?: number; updated?: number; busy?: number; idle?: number; archived?: number | null }
   location?: { directory?: string }
-  model?: { providerID?: string; id?: string }
+  model?: { providerID?: string; id?: string; variant?: string }
 }
 
 /** The part of the session client this plugin calls. */

@@ -192,6 +192,21 @@ describe("plugin wiring", () => {
     expect(view.text).toContain("unusable: stale")
     expect(file).toBe(stale.dir)
   })
+  test("status names the model variant; sentinel and limit lookups stay on the bare id", async () => {
+    const f = await load()
+    f.sessionInfo.ses_test_123456.model = { providerID: "p", id: "m", variant: "high" }
+    expect((await f.rpcCall("status", { sessionID: "ses_test_123456" })).model).toBe("p/m#high")
+    // The context hook may carry a variant: the limit is still found on provider/id, and the tool text
+    // keeps the sentinel's variant-free key.
+    await f.hooks.context({ sessionID: "ses_test_123456", agent: "build", model: { providerID: "p", id: "m", variant: "high" }, system: [{ type: "text", text: "x".repeat(400) }], messages: [], tools: {} })
+    const after = await f.rpcCall("status", { sessionID: "ses_test_123456" })
+    expect(after.model).toBe("p/m#high")
+    expect(after.limit).toBe(1000)
+    expect(after.text).toContain("model=p/m")
+    // Without a variant the key stays bare.
+    f.sessionInfo.ses_test_123456.model = { providerID: "p", id: "m" }
+    expect((await f.rpcCall("status", { sessionID: "ses_test_123456" })).model).toBe("p/m")
+  })
   test("rotate RPC runs the same gate and archive as the tool for an explicit session id", async () => {
     const f = await load({}, { automations: [{ id: "aut_1", name: "nightly", directory: "/work", action: { type: "prompt", prompt: "ping ses_test_123456", to: { session: "ses_test_123456" } } }, { id: "aut_other", action: { to: { session: "ses_other" } } }] })
     expect((await f.rpcCall("rotate", { sessionID: "ses_test_123456" })).content).toContain("confirm:true is required")

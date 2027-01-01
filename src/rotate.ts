@@ -229,7 +229,11 @@ export async function sessionStatus(
         ageMs: info?.modifiedAt != null ? Math.max(0, now - info.modifiedAt) : null,
       }
     : null
-  const model = session?.model?.id ? `${session.model.providerID ?? ""}/${session.model.id}` : status.model
+  // The session's own key keeps the variant (`provider/id#variant`); limit lookups stay on the bare
+  // provider/id (the sentinel never sees a variant), so nothing here feeds `#variant` into them.
+  const model = session?.model?.id
+    ? `${session.model.providerID ?? ""}/${session.model.id}${session.model.variant ? `#${session.model.variant}` : ""}`
+    : status.model
   return {
     sessionID,
     title: session?.title ?? null,

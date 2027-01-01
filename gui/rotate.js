@@ -95,14 +95,44 @@ function parseTarget(text) {
 function pickTarget(models, currentKey, requested) {
   const options = []
   const seen = new Set()
+  const addOption = (key, label) => {
+    if (!key || seen.has(key)) return
+    seen.add(key)
+    options.push({ value: key, label })
+  }
+  // The base keys (`providerID/modelID`) the list offers, and a display name per base, so the session's own
+  // variant key can be added as an option even though the list does not name variants (2.7.0 does not).
+  const bases = new Set()
+  const names = new Map()
   for (const model of Array.isArray(models) ? models : []) {
     const key = modelKey(model)
-    if (!key || seen.has(key)) continue
-    seen.add(key)
-    options.push({ value: key, label: `${model.name || key}${key === currentKey ? " (current)" : ""}` })
+    if (!key) continue
+    bases.add(key)
+    const name = model.name || key
+    if (!names.has(key)) names.set(key, name)
+    addOption(key, `${name}${key === currentKey ? " (current)" : ""}`)
+    // A list entry that carries a `variants` object offers one option per variant (`providerID/modelID#key`).
+    const variants = model && model.variants && typeof model.variants === "object" && !Array.isArray(model.variants) ? model.variants : null
+    if (variants) {
+      for (const variant of Object.keys(variants)) {
+        const variantKey = `${key}#${variant}`
+        addOption(variantKey, `${name}#${variant}${variantKey === currentKey ? " (current)" : ""}`)
+      }
+    }
+  }
+  // The session runs on a key that may carry a variant the list does not name. Its base being listed is
+  // enough: add it so the current choice, variant included, is visible and selectable as "(current)".
+  if (currentKey && !seen.has(currentKey)) {
+    const hash = currentKey.indexOf("#")
+    if (hash > 0 && bases.has(currentKey.slice(0, hash))) {
+      const base = currentKey.slice(0, hash)
+      addOption(currentKey, `${names.get(base) || base}${currentKey.slice(hash)} (current)`)
+    }
   }
   const wanted = requested || currentKey || ""
-  const known = options.some((option) => option.value === wanted)
+  // A key with `#variant` is valid when its base model is in the list, or it matches an option exactly.
+  const hash = wanted.indexOf("#")
+  const known = seen.has(wanted) || (hash > 0 && bases.has(wanted.slice(0, hash)))
   if (wanted && !known) {
     return { options, key: wanted, error: `The requested target model "${wanted}" is not available for this directory.` }
   }
