@@ -350,6 +350,25 @@ function agoText(ms) {
   return `${Math.round(ms / 3_600_000)}h`
 }
 
+const ROTATED_SUFFIX = / — rotated (\d{4}-\d{2}-\d{2})$/
+
+/** The local date (`YYYY-MM-DD`) of `now`, a Date or a millisecond timestamp. */
+function localDate(now) {
+  const d = now instanceof Date ? now : new Date(now)
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`
+}
+
+/**
+ * The default title of the successor session: the old title with the rotation's local date, so a second
+ * rotation replaces the dated suffix instead of growing a second one. Empty when the old title is empty,
+ * so callers can fall back (the user can still type any title).
+ */
+function successorTitle(oldTitle, now) {
+  const base = String(oldTitle || "").replace(ROTATED_SUFFIX, "")
+  if (!base.trim()) return ""
+  return `${base} — rotated ${localDate(now)}`
+}
+
 // ---- the wizard -----------------------------------------------------------------------------------
 
 /**
@@ -365,8 +384,10 @@ class Wizard {
   constructor(host) {
     this.host = host
     this.session = host.session
+    // The stored title is a typed or earlier choice only; the session's own title stays on `session.title`,
+    // so the dialog can prefill the dated successor default on first open.
     /** @type {Progress} */
-    this.progress = normalizeProgress(host.load(), host.now(), host.session.id, host.session.title)
+    this.progress = normalizeProgress(host.load(), host.now(), host.session.id, "")
     /** The overview: the server's status, the automations and the models; volatile. @type {any} */
     this.overview = { status: null, automations: [], models: [], loading: false, error: "", rpcAvailable: null, targetError: "", targetOptions: [] }
     this.tuning = { ...tuning, ...(host.tuning || {}) }
@@ -621,7 +642,9 @@ class Wizard {
       let replacement = this.progress.replacement
       let prompts
       if (!replacement) {
-        const title = (this.host.readTitle() || this.progress.title || this.session.title || "").trim() || this.session.title || "Rotated session"
+        const typed = (this.host.readTitle() || this.progress.title || "").trim()
+        // The fallback default carries the rotation date (see successorTitle); an explicitly typed title wins.
+        const title = typed || successorTitle(this.session.title, this.host.now()) || this.session.title || "Rotated session"
         this.progress.title = title
         const created = await this.request("POST", "/api/session", {
           title,
@@ -832,7 +855,7 @@ class Wizard {
     ++this.attempt
     ++this.token
     const target = this.progress.target
-    this.progress = freshProgress(this.host.now(), this.session.id, this.session.title)
+    this.progress = freshProgress(this.host.now(), this.session.id, "")
     this.progress.target = target
     this.confirming = false
     this.busy = ""
@@ -877,4 +900,5 @@ module.exports = {
   replacementMetadata,
   archivedMetadata,
   agoText,
+  successorTitle,
 }

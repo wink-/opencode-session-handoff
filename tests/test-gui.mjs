@@ -649,6 +649,32 @@ const openDialog = async (context, input = "") => {
   assert.deepEqual(created[2].model, { providerID: "prov", id: "chat", variant: "fast" })
 }
 {
+  // The default successor title: the old title plus the local rotation date, replacing an existing dated
+  // suffix instead of growing a second one.
+  const { logic } = boot({})
+  const first = logic.successorTitle("Oracle", new Date(2026, 11, 31, 8, 0))
+  assert.equal(first, "Oracle — rotated 2026-12-31")
+  assert.equal(logic.successorTitle(first, new Date(2027, 0, 2, 9, 30)), "Oracle — rotated 2027-01-02")
+  assert.equal(logic.successorTitle(first, new Date(2026, 11, 31, 8, 0)), first, "the same day does not grow a second suffix")
+  assert.equal(logic.successorTitle("", new Date(2026, 11, 31)), "", "no old title, no default")
+}
+{
+  // The dialog prefills the title field (and its placeholder) with the dated default, and step 2 falls back
+  // to it when nothing was typed.
+  const context = boot({})
+  const now = new Date()
+  const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`
+  let tree = await openDialog(context)
+  assert.equal(context.editor.Text(), `Old session — rotated ${today}`)
+  assert.equal(context.find(tree, "rotate-title-field").props.placeholder, `Old session — rotated ${today}`)
+  press(context.find(tree, "rotate-ask-handoff"))
+  await settle()
+  press(context.find(context.render(), "rotate-create-replacement"))
+  await settle()
+  const created = context.state.requests.find(([m, p]) => m === "POST" && p === "/api/session")
+  assert.equal(created[2].title, `Old session — rotated ${today}`)
+}
+{
   // Stale handoff: the server reports it unusable, so step 1 keeps waiting (and the session going idle
   // ends the wait with Retry); a refusal from the rotate RPC leaves the session unarchived and says why.
   const context = boot({ handoff: { path: HANDOFF, modifiedAt: Date.now() - 3 * 86_400_000, usable: false }, agentWritesHandoff: false })
@@ -820,4 +846,4 @@ if (process.env.DEBUG_GUI) console.log(JSON.stringify({requests: createContext({
 }
 
 assert.equal(warns.length, 0, `the plugin warned: ${warns.join("; ")}`)
-console.log("GUI tests passed (opencode-session-handoff: /rotate wizard through four steps, fresh handoff, refusals, per-item PATCH result, prompt id replacement, 2.7.0 message shape, archive blocked by a failed PATCH then retried, server-clock handoff check under a skewed Desktop clock, resumable progress)")
+console.log("GUI tests passed (opencode-session-handoff: /rotate wizard through four steps, fresh handoff, refusals, per-item PATCH result, prompt id replacement, 2.7.0 message shape, archive blocked by a failed PATCH then retried, server-clock handoff check under a skewed Desktop clock, resumable progress, model variant kept from status through the picker to the created session, dated successor title)")
