@@ -30,7 +30,7 @@ export const REPLACEMENT_TEMPLATE = [
   "You are the replacement for session {{oldAlias}}, which was rotated because its context was filling up.",
   "1. Read the handoff at {{handoffPath}} first, in full.",
   "2. Verify the repository and operations state it describes before trusting it (git status, open PRs, running jobs).",
-  "3. Continue its next_steps. Record the new session id in the handoff, daybook and session map if the handoff names them.",
+  "3. Continue its next_steps. Record the new session id in the daybook and session map, if the handoff names them. Do not edit the handoff file: the server appends the successor line to it when the old session is archived.",
   "Reply first with one line only: `Ready: {{handoffPath}}`",
 ].join("\n")
 

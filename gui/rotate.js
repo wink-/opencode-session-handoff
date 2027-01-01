@@ -95,14 +95,44 @@ function parseTarget(text) {
 function pickTarget(models, currentKey, requested) {
   const options = []
   const seen = new Set()
+  const addOption = (key, label) => {
+    if (!key || seen.has(key)) return
+    seen.add(key)
+    options.push({ value: key, label })
+  }
+  // The base keys (`providerID/modelID`) the list offers, and a display name per base, so the session's own
+  // variant key can be added as an option even though the list does not name variants (2.7.0 does not).
+  const bases = new Set()
+  const names = new Map()
   for (const model of Array.isArray(models) ? models : []) {
     const key = modelKey(model)
-    if (!key || seen.has(key)) continue
-    seen.add(key)
-    options.push({ value: key, label: `${model.name || key}${key === currentKey ? " (current)" : ""}` })
+    if (!key) continue
+    bases.add(key)
+    const name = model.name || key
+    if (!names.has(key)) names.set(key, name)
+    addOption(key, `${name}${key === currentKey ? " (current)" : ""}`)
+    // A list entry that carries a `variants` object offers one option per variant (`providerID/modelID#key`).
+    const variants = model && model.variants && typeof model.variants === "object" && !Array.isArray(model.variants) ? model.variants : null
+    if (variants) {
+      for (const variant of Object.keys(variants)) {
+        const variantKey = `${key}#${variant}`
+        addOption(variantKey, `${name}#${variant}${variantKey === currentKey ? " (current)" : ""}`)
+      }
+    }
+  }
+  // The session runs on a key that may carry a variant the list does not name. Its base being listed is
+  // enough: add it so the current choice, variant included, is visible and selectable as "(current)".
+  if (currentKey && !seen.has(currentKey)) {
+    const hash = currentKey.indexOf("#")
+    if (hash > 0 && bases.has(currentKey.slice(0, hash))) {
+      const base = currentKey.slice(0, hash)
+      addOption(currentKey, `${names.get(base) || base}${currentKey.slice(hash)} (current)`)
+    }
   }
   const wanted = requested || currentKey || ""
-  const known = options.some((option) => option.value === wanted)
+  // A key with `#variant` is valid when its base model is in the list, or it matches an option exactly.
+  const hash = wanted.indexOf("#")
+  const known = seen.has(wanted) || (hash > 0 && bases.has(wanted.slice(0, hash)))
   if (wanted && !known) {
     return { options, key: wanted, error: `The requested target model "${wanted}" is not available for this directory.` }
   }
@@ -320,6 +350,27 @@ function agoText(ms) {
   return `${Math.round(ms / 3_600_000)}h`
 }
 
+// A previous rotation's suffix and whatever was appended after it — manual rotations may name the model,
+// e.g. "Support — rotated 2026-12-30 (glm-5.4)" — so a wizard rotation yields one dated suffix.
+const ROTATED_SUFFIX = / — rotated \d{4}-\d{2}-\d{2}.*$/
+
+/** The local date (`YYYY-MM-DD`) of `now`, a Date or a millisecond timestamp. */
+function localDate(now) {
+  const d = now instanceof Date ? now : new Date(now)
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`
+}
+
+/**
+ * The default title of the successor session: the old title with the rotation's local date, so a second
+ * rotation replaces the dated suffix instead of growing a second one. Empty when the old title is empty,
+ * so callers can fall back (the user can still type any title).
+ */
+function successorTitle(oldTitle, now) {
+  const base = String(oldTitle || "").replace(ROTATED_SUFFIX, "")
+  if (!base.trim()) return ""
+  return `${base} — rotated ${localDate(now)}`
+}
+
 // ---- the wizard -----------------------------------------------------------------------------------
 
 /**
@@ -335,8 +386,10 @@ class Wizard {
   constructor(host) {
     this.host = host
     this.session = host.session
+    // The stored title is a typed or earlier choice only; the session's own title stays on `session.title`,
+    // so the dialog can prefill the dated successor default on first open.
     /** @type {Progress} */
-    this.progress = normalizeProgress(host.load(), host.now(), host.session.id, host.session.title)
+    this.progress = normalizeProgress(host.load(), host.now(), host.session.id, "")
     /** The overview: the server's status, the automations and the models; volatile. @type {any} */
     this.overview = { status: null, automations: [], models: [], loading: false, error: "", rpcAvailable: null, targetError: "", targetOptions: [] }
     this.tuning = { ...tuning, ...(host.tuning || {}) }
@@ -591,7 +644,9 @@ class Wizard {
       let replacement = this.progress.replacement
       let prompts
       if (!replacement) {
-        const title = (this.host.readTitle() || this.progress.title || this.session.title || "").trim() || this.session.title || "Rotated session"
+        const typed = (this.host.readTitle() || this.progress.title || "").trim()
+        // The fallback default carries the rotation date (see successorTitle); an explicitly typed title wins.
+        const title = typed || successorTitle(this.session.title, this.host.now()) || this.session.title || "Rotated session"
         this.progress.title = title
         const created = await this.request("POST", "/api/session", {
           title,
@@ -802,7 +857,7 @@ class Wizard {
     ++this.attempt
     ++this.token
     const target = this.progress.target
-    this.progress = freshProgress(this.host.now(), this.session.id, this.session.title)
+    this.progress = freshProgress(this.host.now(), this.session.id, "")
     this.progress.target = target
     this.confirming = false
     this.busy = ""
@@ -847,4 +902,5 @@ module.exports = {
   replacementMetadata,
   archivedMetadata,
   agoText,
+  successorTitle,
 }

@@ -1,0 +1,11 @@
+eval/evaluate.sh run at 20270101T001848Z on branch fix/rotate-variant-title-successor (review follow-ups: dated-suffix replacement, type-check docs)
+bun test v1.4.5 (a7733435c)
+
+ 49 pass
+ 0 fail
+ 628 expect() calls
+Ran 49 tests across 2 files. [141.00ms]
+package tests passed (gui/plugin.toml opencode-session-handoff@0.3.1, contract 1.22, satisfies tests/contracts/plugin.schema.v2.6.7.json)
+GUI tests passed (opencode-session-handoff: /rotate wizard through four steps, fresh handoff, refusals, per-item PATCH result, prompt id replacement, 2.7.0 message shape, archive blocked by a failed PATCH then retried, server-clock handoff check under a skewed Desktop clock, resumable progress, model variant kept from status through the picker to the created session, dated successor title)
+okf_check: 4 markdown file(s), 2 concept(s), 0 error(s), 0 warning(s)
+PASS: objective evaluation

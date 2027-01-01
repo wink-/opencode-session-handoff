@@ -186,7 +186,9 @@ function createContext(options = {}) {
   function statusOutput(sessionID) {
     const session = state.sessions[sessionID]
     return {
-      sessionID, title: session.title, agent: session.agent, model: session.model ? `${session.model.providerID}/${session.model.id}` : null,
+      sessionID, title: session.title, agent: session.agent,
+      // The server names the session's variant in the model key (`provider/id#variant`, src/rotate.ts).
+      model: session.model ? `${session.model.providerID}/${session.model.id}${session.model.variant ? `#${session.model.variant}` : ""}` : null,
       directory: session.directory, archived: state.archived && sessionID === OLD,
       // The server's rule (src/rotate.ts isIdle): an idle timestamp that is not older than the last busy start.
       idle: typeof session.time.idle === "number" && (typeof session.time.busy !== "number" || session.time.idle >= session.time.busy),
@@ -589,6 +591,93 @@ const openDialog = async (context, input = "") => {
   assert.equal(context.store.get(OLD).target, "prov/chat")
 }
 {
+  // The session's model keeps its variant: the status names `prov/cur#high`, that key is the default target
+  // and the "(current)" option, and step 2 creates the replacement with the same variant.
+  const context = boot({})
+  context.state.sessions[OLD].model = { providerID: "prov", id: "cur", variant: "high" }
+  let tree = await openDialog(context)
+  const text = context.texts(tree)
+  assert.match(text, /Model: prov\/cur#high/)
+  assert.doesNotMatch(text, /not available/)
+  const select = context.find(tree, "rotate-target-select")
+  assert.equal(select.props.value, "prov/cur#high")
+  // The list's own options first, then the session's variant key appended as "(current)".
+  assert.deepEqual(select.props.options.map((option) => option.value), ["prov/cur", "prov/chat", "prov/cur#high"])
+  assert.equal(select.props.options.find((option) => option.value === "prov/cur#high").label, "Current#high (current)")
+  assert.equal(context.store.get(OLD).target, "prov/cur#high")
+  press(context.find(tree, "rotate-ask-handoff"))
+  await settle()
+  press(context.find(context.render(), "rotate-create-replacement"))
+  await settle()
+  const created = context.state.requests.find(([m, p]) => m === "POST" && p === "/api/session")
+  assert.deepEqual(created[2].model, { providerID: "prov", id: "cur", variant: "high" }, "step 2 creates the session with the variant")
+}
+{
+  // Pure target picking: a `#variant` key is valid when its base model is listed (and the current variant key
+  // becomes an option), a list entry's `variants` object expands into options, and an unknown base is refused.
+  const { logic } = boot({})
+  const accepted = logic.pickTarget(
+    [{ providerID: "prov", id: "cur", name: "Current" }, { providerID: "prov", id: "chat", name: "Chat", variants: { fast: {}, slow: {} } }],
+    "prov/cur#high",
+    "prov/chat#fast",
+  )
+  assert.equal(accepted.error, "")
+  assert.equal(accepted.key, "prov/chat#fast")
+  // The list's own options (base first, then its variants), then the session's variant key appended as "(current)".
+  assert.deepEqual(accepted.options.map((option) => option.value), ["prov/cur", "prov/chat", "prov/chat#fast", "prov/chat#slow", "prov/cur#high"])
+  assert.equal(accepted.options.find((option) => option.value === "prov/cur#high").label, "Current#high (current)")
+  const refused = logic.pickTarget([{ providerID: "prov", id: "cur" }], "prov/cur", "prov/nope#high")
+  assert.equal(refused.key, "prov/nope#high")
+  assert.match(refused.error, /The requested target model "prov\/nope#high" is not available for this directory/)
+}
+{
+  // Through the dialog: a typed variant with a known base is accepted and reaches POST /api/session; a
+  // variant on an unknown base is refused like the base itself.
+  const context = boot({})
+  let tree = await openDialog(context, "prov/nope#high")
+  assert.match(context.texts(tree), /The requested target model "prov\/nope#high" is not available for this directory/)
+  context.find(tree, "rotate-target-select").props.onChange({ kind: "change", value: "prov/chat#fast" })
+  await settle()
+  tree = context.render()
+  assert.doesNotMatch(context.texts(tree), /not available/)
+  assert.equal(context.store.get(OLD).target, "prov/chat#fast")
+  press(context.find(tree, "rotate-ask-handoff"))
+  await settle()
+  press(context.find(context.render(), "rotate-create-replacement"))
+  await settle()
+  const created = context.state.requests.find(([m, p]) => m === "POST" && p === "/api/session")
+  assert.deepEqual(created[2].model, { providerID: "prov", id: "chat", variant: "fast" })
+}
+{
+  // The default successor title: the old title plus the local rotation date, replacing an existing dated
+  // suffix instead of growing a second one — including what a manual rotation appended after the date.
+  const { logic } = boot({})
+  const first = logic.successorTitle("Support", new Date(2026, 11, 31, 8, 0))
+  assert.equal(first, "Support — rotated 2026-12-31")
+  assert.equal(logic.successorTitle(first, new Date(2027, 0, 2, 9, 30)), "Support — rotated 2027-01-02")
+  assert.equal(logic.successorTitle(first, new Date(2026, 11, 31, 8, 0)), first, "the same day does not grow a second suffix")
+  assert.equal(logic.successorTitle("", new Date(2026, 11, 31)), "", "no old title, no default")
+  // A manual rotation may name the model after the date; the wizard replaces it all.
+  assert.equal(logic.successorTitle("Support — rotated 2026-12-30 (glm-5.4)", new Date(2027, 0, 1, 8, 0)), "Support — rotated 2027-01-01")
+  assert.equal(logic.successorTitle("Support — rotated 2026-12-30 (glm-5.4) leftovers", new Date(2027, 0, 1, 8, 0)), "Support — rotated 2027-01-01", "everything from the dated suffix to the end goes")
+}
+{
+  // The dialog prefills the title field (and its placeholder) with the dated default, and step 2 falls back
+  // to it when nothing was typed.
+  const context = boot({})
+  const now = new Date()
+  const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`
+  let tree = await openDialog(context)
+  assert.equal(context.editor.Text(), `Old session — rotated ${today}`)
+  assert.equal(context.find(tree, "rotate-title-field").props.placeholder, `Old session — rotated ${today}`)
+  press(context.find(tree, "rotate-ask-handoff"))
+  await settle()
+  press(context.find(context.render(), "rotate-create-replacement"))
+  await settle()
+  const created = context.state.requests.find(([m, p]) => m === "POST" && p === "/api/session")
+  assert.equal(created[2].title, `Old session — rotated ${today}`)
+}
+{
   // Stale handoff: the server reports it unusable, so step 1 keeps waiting (and the session going idle
   // ends the wait with Retry); a refusal from the rotate RPC leaves the session unarchived and says why.
   const context = boot({ handoff: { path: HANDOFF, modifiedAt: Date.now() - 3 * 86_400_000, usable: false }, agentWritesHandoff: false })
@@ -760,4 +849,4 @@ if (process.env.DEBUG_GUI) console.log(JSON.stringify({requests: createContext({
 }
 
 assert.equal(warns.length, 0, `the plugin warned: ${warns.join("; ")}`)
-console.log("GUI tests passed (opencode-session-handoff: /rotate wizard through four steps, fresh handoff, refusals, per-item PATCH result, prompt id replacement, 2.7.0 message shape, archive blocked by a failed PATCH then retried, server-clock handoff check under a skewed Desktop clock, resumable progress)")
+console.log("GUI tests passed (opencode-session-handoff: /rotate wizard through four steps, fresh handoff, refusals, per-item PATCH result, prompt id replacement, 2.7.0 message shape, archive blocked by a failed PATCH then retried, server-clock handoff check under a skewed Desktop clock, resumable progress, model variant kept from status through the picker to the created session, dated successor title)")

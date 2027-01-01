@@ -73,7 +73,8 @@ module.exports = plugin.defineWindow((ctx) => {
     if (!session || typeof session.id !== "string" || !session.id) return
     const w = wizardFor(session)
     w.requested = logic.parseTarget(input)
-    if (!titleEditor.Text()) titleEditor.SetText(w.progress.title || session.title || "")
+    // The default successor title carries the rotation date; a stored (typed) title wins over it.
+    if (!titleEditor.Text()) titleEditor.SetText(w.progress.title || logic.successorTitle(session.title, Date.now()) || session.title || "")
     task.spawn(async () => {
       await w.refresh()
       w.resume()
@@ -159,7 +160,7 @@ module.exports = plugin.defineWindow((ctx) => {
     rows.push(
       ui.col({ key: "rotate-new-title", w: "full", gap: 4 }, [
         label("New session title", { key: "rotate-new-title-label" }),
-        ui.field({ key: "rotate-title-field", editor: titleEditor, placeholder: session.title || "Rotated session", disabled: !!w.progress.replacement }),
+        ui.field({ key: "rotate-title-field", editor: titleEditor, placeholder: logic.successorTitle(session.title, Date.now()) || session.title || "Rotated session", disabled: !!w.progress.replacement }),
       ]),
     )
     return rows
